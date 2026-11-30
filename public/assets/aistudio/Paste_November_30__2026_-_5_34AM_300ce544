@@ -1,0 +1,819 @@
+ZipSlide — Wiring & Logic Prompt
+
+The layout exists. Now it needs to actually work. Paste everything between the markers into your agent.
+
+---
+
+```markdown
+# MISSION
+
+The UI shell for ZipSlide is built — all screens, components, navigation, and design tokens exist. Nothing is wired to real data yet. Your job is to make every screen functional: real scanning, real thumbnails, real persistence, real playback, real file operations.
+
+Do not redesign the UI. Do not rename components. Do not add screens. Wire what exists.
+
+Where a screen currently shows hardcoded/placeholder data, replace it with real state. Where a button does nothing, give it the behavior specified below. Where a list is empty, populate it from the data layer.
+
+After each section, report: what now works end-to-end, what's stubbed, what you had to change in the existing UI to make it work (and why).
+
+---
+
+# 1. WHAT EXISTS vs WHAT'S MISSING
+
+**Exists (do not rewrite):**
+- All Compose screens and components
+- Navigation graph and routes
+- `DesignTokens.kt` with all colors, type, spacing, radii, motion
+- Theme setup
+- Onboarding screen
+- Empty/loading/error visual states
+
+**Missing (your job):**
+- Data layer: `ZipRepository`, `SettingsRepository`, `ZipMetaDao`, `VolumeRepository`
+- ViewModels for every screen
+- State management and event handling
+- Real scanning, thumbnail generation, caching
+- Permission flows with real state transitions
+- File operations: rename, delete, copy, move, share, extract
+- Slideshow playback engine
+- Persistence: Room, DataStore, scan cache
+- Broadcast receivers for volume changes
+- WorkManager jobs for background scanning and thumbnail warming
+
+---
+
+# 2. ARCHITECTURE CONTRACT
+
+## Layers
+
+```
+UI (Compose)
+  ↓ observes StateFlow, sends events
+ViewModel (one per screen)
+  ↓ calls suspend functions, observes Flows
+Repository
+  ↓ reads/writes
+Data sources (Room / DataStore / File system / ZipFile)
+```
+
+**Rules:**
+- ViewModels never touch `Context` directly — take repositories via constructor. Use `AndroidViewModel` only if a repository genuinely needs `Application` (it does — for `filesDir`, `contentResolver`).
+- Repositories are singletons. Wire with a simple manual DI container (`AppContainer`) hung off the `Application` class. No Hilt unless you ask first.
+- UI state is a single immutable `data class` per screen. No scattered `mutableStateOf` in the Composable for things that come from the data layer.
+- Events flow up via a sealed `sealed interface XxxEvent`. No lambdas passed 4 levels deep.
+- Every suspend function that touches disk runs on `Dispatchers.IO`. Every Flow that reads disk uses `.flowOn(Dispatchers.IO)`.
+
+## AppContainer
+
+```kotlin
+class AppContainer(app: Application) {
+    val settings: SettingsRepository by lazy { SettingsRepository(app) }
+    val metaDao: ZipMetaDao by lazy { AppDatabase.get(app).zipMetaDao() }
+    val volumes: VolumeRepository by lazy { VolumeRepository(app) }
+    val zips: ZipRepository by lazy { ZipRepository(app, settings, metaDao, volumes) }
+    val scanCache: ScanCacheDao by lazy { AppDatabase.get(app).scanCacheDao() }
+}
+```
+
+Expose via `Application`:
+```kotlin
+class ZipSlideApp : Application() {
+    lateinit var container: AppContainer
+    override fun onCreate() { super.onCreate(); container = AppContainer(this) }
+}
+```
+
+Access in ViewModels via `AndroidViewModel` + `application.container` OR a `ViewModelProvider.Factory` that pulls from the container. Pick one, be consistent.
+
+---
+
+# 3. DATA LAYER — EXACT SCHEMAS
+
+## Room
+
+```kotlin
+@Entity(tableName = "zip_meta")
+data class ZipMeta(
+    @PrimaryKey val path: String,
+    val favorite: Boolean = false,
+    val lastFrameIndex: Int = 0,
+    val watchCount: Int = 0,
+    val updatedAt: Long = 0L
+)
+
+@Entity(tableName = "scan_cache")
+data class ScanCacheEntry(
+    @PrimaryKey val path: String,
+    val volumeId: String,          // "primary" | "sdcard" | "usb:XXXX"
+    val fileName: String,
+    val sizeBytes: Long,
+    val lastModified: Long,
+    val imageCount: Int,
+    val hasCover: Boolean,         // 1.jpg present
+    val isEncrypted: Boolean,
+    val isCorrupt: Boolean,
+    val scannedAt: Long
+)
+
+@Dao
+interface ZipMetaDao {
+    @Query("SELECT * FROM zip_meta WHERE path = :path")
+    suspend fun get(path: String): ZipMeta?
+
+    @Query("SELECT * FROM zip_meta")
+    fun observeAll(): Flow<List<ZipMeta>>
+
+    @Upsert suspend fun upsert(meta: ZipMeta)
+    @Query("DELETE FROM zip_meta WHERE path = :path")
+    suspend fun delete(path: String)
+    @Query("SELECT path FROM zip_meta")
+    suspend fun allPaths(): List<String>
+}
+
+@Dao
+interface ScanCacheDao {
+    @Query("SELECT * FROM scan_cache ORDER BY fileName COLLATE NOCASE")
+    fun observeAll(): Flow<List<ScanCacheEntry>>
+
+    @Upsert suspend fun upsertAll(entries: List<ScanCacheEntry>)
+    @Query("DELETE FROM scan_cache WHERE path NOT IN (:live)")
+    suspend fun pruneMissing(live: List<String>)
+    @Query("DELETE FROM scan_cache WHERE volumeId = :volumeId")
+    suspend fun clearVolume(volumeId: String)
+    @Query("SELECT path FROM scan_cache WHERE volumeId = :volumeId")
+    suspend fun pathsForVolume(volumeId: String): List<String>
+}
+```
+
+**Do NOT delete `scan_cache` rows for an unmounted volume.** Only prune rows whose file no longer exists when the volume IS mounted.
+
+## DataStore
+
+```kotlin
+private val Context.dataStore by preferencesDataStore("settings")
+
+data class AppSettings(
+    val theme: ThemeMode = ThemeMode.SYSTEM,
+    val viewMode: ViewMode = ViewMode.GRID_MEDIUM,
+    val showFilenames: Boolean = true,
+    val showBadges: Boolean = true,
+    val sortBy: SortBy = SortBy.NAME,
+    val ascending: Boolean = true,
+    val naturalSort: Boolean = true,
+    val volumeFilter: VolumeFilter = VolumeFilter.ALL,
+    val customScanRoots: Set<String> = emptySet(),   // SAF tree URIs
+    val includeSubfolders: Boolean = true,
+    val showHidden: Boolean = false,
+    val slideIntervalMs: Int = 3000,
+    val slideShuffle: Boolean = false,
+    val slideLoop: Boolean = true,
+    val slideFitToScreen: Boolean = true,
+    val slideKeepScreenOn: Boolean = true,
+    val thumbnailPx: Int = 512,
+)
+
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+enum class ViewMode { GRID_SMALL, GRID_MEDIUM, GRID_LARGE, LIST }
+enum class SortBy { NAME, DATE_MODIFIED, DATE_CREATED, SIZE, IMAGE_COUNT, RANDOM }
+enum class VolumeFilter { ALL, INTERNAL, SD, USB }
+```
+
+`SettingsRepository.settings: Flow<AppSettings>` and `suspend fun update(transform: (AppSettings) -> AppSettings)`.
+
+Random sort: **do not use `Random` directly in the comparator** — it re-rolls on every recomposition. Sort by a stable seed stored in the ViewModel (`Random(seed)`), regenerate the seed only on explicit user action (pulling to refresh, tapping sort again).
+
+---
+
+# 4. REPOSITORY CONTRACTS
+
+## VolumeRepository
+
+```kotlin
+data class Volume(
+    val id: String,          // "primary" | "sdcard" | "usb:XXXX-XXXX"
+    val label: String,       // "Internal storage" | "SD card" | "USB"
+    val root: File?,         // null if SAF-only
+    val safUri: Uri?,        // non-null if only accessible via SAF
+    val isRemovable: Boolean,
+    val isMounted: Boolean,
+    val isReadable: Boolean
+)
+
+class VolumeRepository(app: Application) {
+    fun observeVolumes(): Flow<List<Volume>>
+    fun currentVolumes(): List<Volume>
+    fun volumeFor(path: String): Volume?
+    fun onMountChanged(): Flow<Unit>   // emits on any MEDIA_* broadcast
+}
+```
+
+Implementation notes:
+- Enumerate via `getExternalFilesDirs(null)`, climb 4 parents, dedupe by `canonicalPath`.
+- Map `primary` → `Environment.getExternalStorageDirectory()`.
+- IDs derived from the volume root path (stable across remounts).
+- `isReadable` = `root?.canRead() == true` OR a persisted SAF URI exists for that root.
+- Register `BroadcastReceiver` for `ACTION_MEDIA_MOUNTED`, `ACTION_MEDIA_UNMOUNTED`, `ACTION_MEDIA_EJECT` — filter on the `file` scheme. Re-emit `observeVolumes()` on each.
+
+## ZipRepository
+
+```kotlin
+sealed interface ZipSource {
+    data class Direct(val file: File) : ZipSource
+    data class Saf(val uri: Uri, val displayName: String) : ZipSource
+}
+
+data class ZipEntryInfo(
+    val name: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val compressedSize: Long
+)
+
+class ZipRepository(
+    app: Application,
+    settings: SettingsRepository,
+    metaDao: ZipMetaDao,
+    volumes: VolumeRepository,
+) {
+    // --- scan ---
+    fun scan(): Flow<ScanProgress>
+    suspend fun rescanNow()
+    fun observeCached(): Flow<List<ZipItem>>
+
+    // --- thumbnail ---
+    suspend fun thumbnail(zip: ZipItem, px: Int): Bitmap?
+
+    // --- entries ---
+    suspend fun listEntries(zip: ZipItem): List<ZipEntryInfo>
+    suspend fun listImageEntries(zip: ZipItem): List<ZipEntryInfo>   // filtered + natural sorted
+
+    // --- reads ---
+    suspend fun readEntry(zip: ZipItem, entryName: String, targetPx: Int): Bitmap?
+
+    // --- writes ---
+    suspend fun rename(zip: ZipItem, newName: String): Result<File>
+    suspend fun delete(zip: ZipItem): Result<Unit>
+    suspend fun copyTo(zip: ZipItem, destDirUri: Uri): Result<Uri>
+    suspend fun moveTo(zip: ZipItem, destDirUri: Uri): Result<Uri>
+    suspend fun extractAll(zip: ZipItem, destDirUri: Uri): Flow<ExtractProgress>
+    suspend fun shareUri(zip: ZipItem): Uri
+
+    // --- cache ---
+    suspend fun clearCache()
+    suspend fun cacheSizeBytes(): Long
+    suspend fun regenerateAll()
+}
+
+data class ZipItem(
+    val path: String,
+    val displayName: String,
+    val source: ZipSource,
+    val volumeId: String,
+    val sizeBytes: Long,
+    val lastModified: Long,
+    val imageCount: Int,
+    val hasCover: Boolean,
+    val isEncrypted: Boolean,
+    val isCorrupt: Boolean,
+    val favorite: Boolean,
+    val isVolumeMounted: Boolean,
+)
+
+sealed interface ScanProgress {
+    data object Idle : ScanProgress
+    data class Scanning(val volumesDone: Int, val volumesTotal: Int, val found: Int) : ScanProgress
+    data class Done(val total: Int, val elapsedMs: Long) : ScanProgress
+    data class Failed(val error: Throwable) : ScanProgress
+}
+
+data class ExtractProgress(val done: Int, val total: Int, val currentName: String)
+```
+
+---
+
+# 5. CORE MECHANISMS — STEP BY STEP
+
+## 5.1 The scan pipeline
+
+Trigger sources: app launch, user rescan, media mount broadcast, permission granted, settings change (scan root, include subfolders, show hidden).
+
+Steps:
+
+1. Read current volumes from `VolumeRepository.currentVolumes()`.
+2. Filter by `settings.volumeFilter` (ALL / INTERNAL / SD / USB).
+3. For each volume, launch a coroutine on a bounded dispatcher (`Dispatchers.IO.limitedParallelism(4)`).
+4. Inside each volume: walk the filesystem.
+   - Skip directories named `Android`, `.thumbnails`, and anything starting with `.` (unless `showHidden`).
+   - Respect `includeSubfolders` — if false, only the root level.
+   - Cap depth at 8.
+   - If the volume is SAF-only, use `DocumentFile.fromTreeUri(ctx, uri).listFiles()` recursively instead of `File.walkTopDown()`.
+5. For each `.zip` file (case-insensitive extension):
+   - Stat it (`sizeBytes`, `lastModified`).
+   - If a `ScanCacheEntry` exists with the same size + lastModified, reuse it — skip the zip open. **This is the single biggest performance win.**
+   - Otherwise open the zip, read the central directory, count image entries, check for `1.jpg`, catch `ZipException` → mark corrupt, catch encrypted entries → mark encrypted.
+6. Emit results to the `scan_cache` table in batches of 50.
+7. After all volumes complete, call `scanCacheDao.pruneMissing(livePaths)`.
+8. Sweep `filesDir/thumbs/` — delete cache files whose source path is not in `livePaths`.
+9. Emit `ScanProgress.Done`.
+
+The browser observes `scanCacheDao.observeAll()` joined with `zipMetaDao.observeAll()` and `VolumeRepository.observeVolumes()` to produce the final `ZipItem` list.
+
+**The scan never blocks the UI.** On cold start: show cached results immediately (from Room), kick off revalidation in the background, update the list as results arrive. If Room is empty, show the skeleton grid.
+
+## 5.2 The thumbnail pipeline
+
+Called from the browser grid for every visible card. Must be fast, deduped, and cancellable.
+
+Steps:
+
+1. Compute cache key: `hash = (canonicalPath + lastModified + sizeBytes + px).hashCode()` → `filesDir/thumbs/{hash}.jpg`.
+2. **Memory cache:** check an `LruCache<String, Bitmap>` sized at `Runtime.maxMemory() / 8`. Hit → return.
+3. **Disk cache:** if the file exists, `BitmapFactory.decodeFile` → put in memory cache → return.
+4. **Generate:** open the zip (direct `File` or SAF `ZipInputStream`), resolve the `1.jpg` entry, read the stream, decode sampled at `px`, write JPEG to disk cache, put in memory cache, return.
+5. **Dedupe in-flight:** if a request for the same key is already running, `await` its `Deferred` instead of starting a second one. Use a `Mutex`-protected `Map<String, Deferred<Bitmap?>>`.
+6. **Cancel on scroll-off:** the call site is a `LaunchedEffect(key = item.path)` — Compose cancels it when the card leaves the composition. The repository must be cancellation-friendly: check `isActive` between steps, and don't leave half-written cache files (write to `.tmp`, then rename).
+
+**`1.jpg` resolution — the exact algorithm:**
+
+```kotlin
+private fun resolveCoverEntry(zf: ZipFile): ZipEntry? {
+    val candidates = zf.entries().asSequence()
+        .filter { !it.isDirectory }
+        .filter { !it.name.startsWith("__MACOSX/") }
+        .filter { !it.name.substringAfterLast('/').startsWith(".") }
+        .toList()
+
+    fun pick(exactName: String): ZipEntry? =
+        candidates
+            .filter { it.name.substringAfterLast('/').equals(exactName, ignoreCase = true) }
+            .minByOrNull { it.name.count { c -> c == '/' } }   // shallowest
+
+    pick("1.jpg")?.let { return it }
+    pick("1.jpeg")?.let { return it }
+    pick("1.png")?.let { return it }
+    pick("1.webp")?.let { return it }
+    pick("1.gif")?.let { return it }
+
+    // fallback: any image starting with "1."
+    candidates.firstOrNull {
+        val base = it.name.substringAfterLast('/')
+        base.startsWith("1.") && base.substringAfterLast('.').lowercase() in IMAGE_EXT
+    }?.let { return it }
+
+    // final fallback: natural-sorted first image
+    return candidates
+        .filter { it.name.substringAfterLast('.').lowercase() in IMAGE_EXT }
+        .minWithOrNull(compareBy { naturalKey(it.name) })
+}
+```
+
+`IMAGE_EXT = setOf("jpg","jpeg","png","webp","bmp","gif","heic","heif")`
+
+**Natural sort — one function, used everywhere:**
+
+```kotlin
+private val DIGITS = Regex("(\\d+)")
+fun naturalKey(s: String): String =
+    s.lowercase().replace(DIGITS) { it.value.padStart(10, '0') }
+```
+
+This exact function must be used for: (a) grid filename sort, (b) slideshow frame order, (c) cover fallback. If grid order and slideshow order ever disagree, it's a bug.
+
+**Decoding — always sampled:**
+
+```kotlin
+private fun decodeSampled(bytes: ByteArray, targetPx: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / sample > targetPx || bounds.outHeight / sample > targetPx) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+}
+```
+
+Never decode at full resolution. Never `inSampleSize = 1` unless the image is smaller than `targetPx`.
+
+## 5.3 The slideshow engine
+
+Entry: user taps a card (from browser) or an image row (from contents) or picks "Slideshow" from the action sheet.
+
+Steps on open:
+
+1. Resolve the image entry list: `zipRepository.listImageEntries(zip)` — filtered, natural-sorted.
+2. Open the `ZipFile` **once** and hold it. Do not reopen per frame. Use a `use` block in a `DisposableEffect(Unit)` in the Composable, or hold it in the ViewModel and close in `onCleared()`.
+3. Compute the play order: if `slideShuffle`, `order = entries.shuffled(Random(seed))` where `seed` is stable for the session; else `order = entries`.
+4. Starting index: from `zipMetaDao.get(path)?.lastFrameIndex`, coerced into `order.indices`. If the user came from the contents screen, use the tapped entry's index instead.
+5. Preload current ± 1 on the IO dispatcher.
+6. Start the auto-advance timer if playing.
+
+On frame change:
+
+1. Cancel any in-flight decode for a frame more than 1 away.
+2. Decode the new frame at ~1600px on IO.
+3. Recycle the bitmap 2 frames back — keep only current ± 1 in memory.
+
+Auto-advance:
+
+- `LaunchedEffect(playing, currentPage, intervalMs)` → `delay(intervalMs)` → advance.
+- On the last page: if `slideLoop` → animate to 0; else → pause.
+- Advancing uses `pager.animateScrollToPage(next)` with spring physics.
+
+Gestures — all handled by `HorizontalPager` + a `Modifier.pointerInput` for zoom:
+
+- Horizontal swipe: pager handles it.
+- Pinch zoom: `detectTransformGestures`, clamp 1×–4×. When zoom > 1, disable pager swipe (consume the horizontal drag).
+- Double-tap: toggle 2× / 1×.
+- Swipe down: `detectVerticalDragGestures` — if `totalDrag > 120dp`, call `onDismiss`. Only when zoom == 1.
+- Tap: toggle chrome. Auto-hide after 3s.
+- Long-press: read the current entry, write it to `MediaStore.Images` via `contentResolver.insert`, show a toast.
+
+On dismiss / `onStop`:
+
+1. Persist `lastFrameIndex = pager.currentPage`.
+2. Increment `watchCount`.
+3. Close the `ZipFile`.
+
+Do not `recycle()` bitmaps on API 26+ — the GC handles it. Just drop the references. (Explicit `recycle()` on API 26+ causes `Canvas: trying to use a recycled bitmap` crashes when Compose holds a reference past the recycle call.)
+
+---
+
+# 6. SCREEN WIRING
+
+For each screen: the ViewModel, its state, its events, and what the Composable must observe.
+
+## 6.1 Onboarding
+
+**ViewModel:** `OnboardingViewModel(volumes, settings, app)`
+- `state: StateFlow<OnboardingState>` — `{ hasPermission: Boolean, isChecking: Boolean, availableFolders: List<Uri> }`
+- `onGrantClicked()` — check `Environment.isExternalStorageManager()`; if false, fire the intent. On return (via `onResume`), recheck.
+- `onChooseFolderClicked()` — launch `ACTION_OPEN_DOCUMENT_TREE`, persist URI via `contentResolver.takePersistableUriPermission`, add to `settings.customScanRoots`.
+- `onOpenSettingsClicked()` — fire `ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` again.
+
+**Composable:** observes `state`. Navigates to `browser` when `hasPermission || customScanRoots.isNotEmpty()`.
+
+## 6.2 Browser
+
+**ViewModel:** `BrowserViewModel(zips, settings, metaDao, volumes)`
+
+```kotlin
+data class BrowserState(
+    val items: List<ZipItem> = emptyList(),
+    val filtered: List<ZipItem> = emptyList(),
+    val scanProgress: ScanProgress = ScanProgress.Idle,
+    val settings: AppSettings = AppSettings(),
+    val selectedPaths: Set<String> = emptySet(),
+    val selectionMode: Boolean = false,
+    val searchQuery: String = "",
+    val activeFilter: BrowserFilter = BrowserFilter.ALL,
+    val menuTarget: ZipItem? = null,
+    val sortSeed: Long = System.currentTimeMillis(),
+)
+
+enum class BrowserFilter { ALL, FAVORITES, MISSING_COVER }
+```
+
+Events:
+- `onCardTap(item)` → navigate to `slideshow/{encodedPath}?start=0`
+- `onCardLongPress(item)` → `menuTarget = item`
+- `onSheetDismiss()` → `menuTarget = null`
+- `onToggleFavorite(item)` → `metaDao.upsert(meta.copy(favorite = !meta.favorite))`
+- `onRename(item, newName)` → `zips.rename()` → on success, update cache + invalidate thumbnail
+- `onDelete(item)` → `zips.delete()` → remove from cache + Room → emit snackbar
+- `onShare(item)` → `zips.shareUri()` → `startActivity(Intent.createChooser(...))`
+- `onCopy(item, destUri)` → launch progress flow
+- `onMove(item, destUri)` → same
+- `onExtract(item, destUri)` → same
+- `onInfo(item)` → open dialog
+- `onSearchChange(query)` → debounce 200ms → update `filtered`
+- `onFilterChange(filter)` → update `filtered`
+- `onSortChange(sortBy)` → `settings.update { it.copy(sortBy = sortBy) }`
+- `onSelectAll()` / `onSelectToggle(path)` / `onClearSelection()`
+- `onRescan()` → `zips.rescanNow()`
+
+**The `filtered` pipeline** — do this in the ViewModel, not the Composable:
+
+```
+items
+  → filter by activeFilter (ALL / FAVORITES / MISSING_COVER)
+  → filter by searchQuery (filename or path contains, case-insensitive)
+  → sort by settings.sortBy + ascending, using naturalKey for NAME
+  → if RANDOM, use Random(sortSeed)
+```
+
+**Composable wiring:**
+- `LazyVerticalGrid` `items(filtered, key = { it.path })`
+- Each card: `LaunchedEffect(item.path) { thumbnail = zips.thumbnail(item, settings.thumbnailPx) }`
+- Empty state: if `scanProgress is Idle && filtered.isEmpty()` → "No zips" state. If scanning → skeleton. If filter yields nothing → context-aware message.
+- Filter chips read `activeFilter`, emit `onFilterChange`.
+- Top bar subtitle reads `filtered.size`, sum of `sizeBytes`, count of distinct `volumeId`.
+- Menu target drives the `ActionSheet`.
+
+## 6.3 Action sheet
+
+No ViewModel — it's a stateless component driven by callbacks from `BrowserViewModel`.
+
+Each row's onClick fires the corresponding event. Copy/Move/Extract launch SAF pickers via `rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree())`, then invoke the event with the returned URI.
+
+Progress sheet: `ProgressSheet` composable observes a `StateFlow<ExtractProgress?>` from a transient `progressState` in the ViewModel. Cancel button cancels the coroutine scope.
+
+## 6.4 Slideshow
+
+**ViewModel:** `SlideshowViewModel(zips, metaDao, settings, savedStateHandle)`
+
+```kotlin
+data class SlideshowState(
+    val zip: ZipItem? = null,
+    val entries: List<String> = emptyList(),      // already natural-sorted
+    val order: List<String> = emptyList(),        // after shuffle
+    val currentIndex: Int = 0,
+    val playing: Boolean = true,
+    val chromeVisible: Boolean = true,
+    val currentBitmap: Bitmap? = null,
+    val preloading: Boolean = false,
+    val error: String? = null,
+)
+```
+
+On `init`:
+- Read `zipPath` from `savedStateHandle`, load the `ZipItem`.
+- Resolve entries via `zips.listImageEntries(zip)`.
+- Compute `order` from settings + seed (seed from `savedStateHandle` so rotation preserves it).
+- Read `lastFrameIndex` from Room, coerce, set `currentIndex`.
+- Launch a coroutine that decodes `currentIndex`, then `currentIndex ± 1`.
+
+Events:
+- `onPageChanged(index)` → decode new, cancel far decodes, cancel preload
+- `onTogglePlay()` → flip `playing`
+- `onToggleChrome()` → flip `chromeVisible`, reset the 3s auto-hide timer
+- `onPrev()` / `onNext()` → `pager.animateScrollToPage(...)` via a callback
+- `onSaveFrame()` → write to MediaStore
+- `onDismiss()` → persist `lastFrameIndex`, increment `watchCount`, close the zip
+
+**Bitmap lifecycle:** keep `currentIndex - 1`, `currentIndex`, `currentIndex + 1` in a small in-memory `Map<Int, Bitmap>`. Evict anything outside that range. The ViewModel holds a `ZipFile` open — close it in `onCleared()`.
+
+## 6.5 Zip contents
+
+**ViewModel:** `ContentsViewModel(zips, savedStateHandle)`
+
+```kotlin
+data class ContentsState(
+    val zip: ZipItem? = null,
+    val images: List<ZipEntryInfo> = emptyList(),
+    val others: List<ZipEntryInfo> = emptyList(),
+    val loading: Boolean = true,
+    val error: String? = null,
+)
+```
+
+- Load entries on init via `zips.listEntries(zip)`.
+- Split: `images` = entries with image extension, natural-sorted. `others` = everything else.
+- Row tap → navigate to `slideshow/{path}?start={imageIndex}`.
+- Extract all button → SAF picker → `zips.extractAll()` → progress flow.
+
+## 6.6 Settings
+
+**ViewModel:** `SettingsViewModel(settings, zips, volumes)`
+
+- `state: StateFlow<AppSettings>` straight from `settings.settings`.
+- Every toggle/slider/segmented writes through `settings.update { ... }`.
+- "Clear cache" → `zips.clearCache()` → recompute `cacheSizeBytes()`.
+- "Regenerate all" → `zips.regenerateAll()` → deletes disk cache, clears memory cache, re-runs scan.
+- "Scan folder" → SAF picker → add to `customScanRoots`.
+- "Volume diagnostics" → navigates to the diagnostics screen (below).
+
+## 6.7 Volume diagnostics
+
+New screen. Small but essential.
+
+**ViewModel:** `VolumeDiagnosticsViewModel(volumes, zips)`
+
+For each volume: label, mount point, isMounted, isReadable, permission path ("Direct" / "SAF" / "None"), zip count from `scan_cache`.
+
+A "Rescan this volume" button per row that re-runs the scan for just that volume.
+
+## 6.8 Storage overview
+
+**ViewModel:** `StorageOverviewViewModel(volumes, scanCache)`
+
+For each volume: total capacity (via `StatFs`), used, free, zip count, total zip size. Below: top-level folders containing zips, aggregated.
+
+---
+
+# 7. NAVIGATION CONTRACT
+
+```kotlin
+sealed class Route(val path: String) {
+    data object Onboarding : Route("onboarding")
+    data object Browser : Route("browser")
+    data object Settings : Route("settings")
+    data object Diagnostics : Route("diagnostics")
+    data object Storage : Route("storage")
+    data class Slideshow(val zipPath: String, val startIndex: Int) :
+        Route("slideshow/${Uri.encode(zipPath)}?start=$startIndex")
+    data class Contents(val zipPath: String) :
+        Route("contents/${Uri.encode(zipPath)}")
+}
+```
+
+- `zipPath` is always URL-encoded — paths contain `/` and sometimes unicode.
+- `Slideshow` and `Contents` read the path from `savedStateHandle` in their ViewModels.
+- Back from `Slideshow` returns to wherever it came from (browser or contents). Use `popBackStack()` — do not navigate explicitly.
+- Rotation preserves the current slideshow frame via `savedStateHandle`.
+
+---
+
+# 8. CONCURRENCY RULES
+
+- All disk I/O on `Dispatchers.IO`.
+- Thumbnail generation on `Dispatchers.IO.limitedParallelism(4)`.
+- Scan on `Dispatchers.IO.limitedParallelism(4)` per volume, but volumes themselves run in parallel.
+- Never block the main thread on a `suspend` call from a Composable — always inside `LaunchedEffect` or a ViewModel scope.
+- Use `SupervisorJob` in ViewModel scopes so one failed child doesn't cancel the rest.
+- Cancellation: check `isActive` between expensive steps in `ZipRepository`. A cancelled thumbnail request must not leave a partial cache file — write to `.tmp`, then `rename()`.
+- `Flow` from Room: use `distinctUntilChanged()` after combining to avoid redundant recompositions.
+- Combine flows with `combine(...)` and `.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), initial)`.
+
+---
+
+# 9. CACHING RULES
+
+Three tiers, in order:
+
+1. **Memory** — `LruCache<String, Bitmap>` in `ZipRepository`, sized at `maxMemory / 8`.
+2. **Disk** — `filesDir/thumbs/{hash}.jpg`, hash = `(canonicalPath + lastModified + size + px)`.
+3. **Scan cache** — Room `scan_cache` table, invalidated per-entry by `(size, lastModified)` mismatch.
+
+Invalidation:
+- Rename / move / delete → delete the disk cache entry for the old path.
+- Settings change to `thumbnailPx` → clear the entire disk cache and memory cache.
+- File deleted externally → swept on next scan.
+- SD card unmounted → do NOT clear. Restore when remounted.
+
+Cache size is visible in Settings. "Clear cache" deletes the directory and clears the LruCache.
+
+---
+
+# 10. ERROR HANDLING
+
+Every repository method that touches disk returns `Result<T>` or throws a typed exception the ViewModel catches. Never let a `ZipException` propagate to the UI.
+
+Typed exceptions:
+```kotlin
+sealed class ZipSlideError : Exception() {
+    class PermissionDenied(val path: String) : ZipSlideError()
+    class FileNotFound(val path: String) : ZipSlideError()
+    class CorruptZip(val path: String, cause: Throwable) : ZipSlideError()
+    class EncryptedZip(val path: String) : ZipSlideError()
+    class ReadOnly(val path: String) : ZipSlideError()
+    class OutOfSpace : ZipSlideError()
+    class SafAccessLost(val uri: Uri) : ZipSlideError()
+}
+```
+
+Map each to a user-facing message in a single `fun ZipSlideError.toUserMessage(): String`. No raw exception messages in toasts.
+
+Every screen has an error state in its `UiState`. The browser renders corrupt/encrypted zips as cards with badges; other screens show a full-screen error with a retry button.
+
+---
+
+# 11. LIFECYCLE
+
+- **Cold start:** show cached `scan_cache` immediately → kick off revalidation in a background coroutine → update as results arrive.
+- **Warm start:** same.
+- **`onStop` during slideshow:** persist frame index.
+- **`onStop` during copy/move/extract:** move the operation into a `WorkManager` job with a foreground notification. Do not lose work on backgrounding.
+- **Volume broadcast received:** trigger a rescan and update `observeVolumes()`.
+- **Permission revoked at runtime:** the next `canRead()` check fails → route back to onboarding.
+- **Process death during scan:** WorkManager resumes.
+
+---
+
+# 12. WORKMANAGER JOBS
+
+1. **`ScanWorker`** — one-shot, unique name `"scan"`. Enqueued on launch, on manual rescan, on media mount. Runs the scan pipeline. Writes to `scan_cache`. Prunes stale rows. Sweeps thumbnail cache.
+2. **`ThumbnailWarmWorker`** — one-shot, unique name `"warm-thumbs"`. After a scan completes, generate thumbnails for all zips with `hasCover = true` and no disk cache entry. Bounded parallelism. Cancellable.
+3. **`ExtractWorker`** — for large extract operations. Foreground notification with progress. Survives backgrounding.
+
+---
+
+# 13. MEDIASTORE INTEGRATION
+
+Only two operations touch MediaStore:
+
+1. **Save frame from slideshow** — `contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ...)`, write the bitmap, show a toast. On API 29+ use `RELATIVE_PATH`; on API 26–28 use the legacy path.
+2. **Extract to gallery** — same, one image at a time, batched. Show progress.
+
+Everywhere else, plain `File` APIs.
+
+---
+
+# 14. TESTING — VERIFY EACH MECHANISM
+
+After wiring, run these checks and report results:
+
+**Scan**
+- [ ] Internal + SD zips both appear
+- [ ] Removing the SD card greys out its zips, does not delete them
+- [ ] Reinserting the SD card un-greys them
+- [ ] Scan of 200 zips with no size/mtime change completes in <2s (cache hit)
+- [ ] Corrupt zip doesn't crash the scan
+- [ ] Encrypted zip doesn't crash the scan
+
+**Thumbnails**
+- [ ] `1.jpg` at root → shown
+- [ ] `1.jpg` in a subfolder, no root `1.jpg` → shown (shallowest)
+- [ ] `1.jpeg` → shown
+- [ ] No `1.*`, has `2.jpg`, `10.jpg` → `10.jpg` is NOT picked over `2.jpg` (natural sort)
+- [ ] No images at all → warning dot, placeholder, no crash
+- [ ] First scroll is slow, second scroll is instant (memory cache)
+- [ ] Kill app, relaunch, first scroll is instant (disk cache)
+- [ ] Change `thumbnailPx` in settings → thumbnails regenerate
+
+**Slideshow**
+- [ ] Frame order matches grid sort order
+- [ ] Rotation preserves current frame
+- [ ] Back button preserves current frame (resume on reentry)
+- [ ] Swipe, pinch, double-tap all work
+- [ ] Auto-advance pauses on tap, resumes on tap
+- [ ] Loop wraps, non-loop stops at last
+- [ ] Shuffle order is stable across rotation
+- [ ] 200-frame zip doesn't OOM
+
+**File ops**
+- [ ] Rename → cache invalidated, thumbnail regenerates
+- [ ] Delete → file gone, cache gone, Room row gone, snackbar shown
+- [ ] Copy to SD → file appears, progress sheet showed
+- [ ] Share → receiving app opens the zip
+- [ ] Extract on read-only SD → "This folder is read-only" toast
+
+**Settings**
+- [ ] Every setting persists across restart
+- [ ] Sort change applies immediately
+- [ ] Natural sort off → `10.jpg` before `2.jpg` (regression check that the toggle works)
+- [ ] Theme change applies immediately
+
+**Accessibility**
+- [ ] TalkBack reads card contents
+- [ ] All touch targets ≥ 48dp
+- [ ] 200% font scale doesn't clip
+
+---
+
+# 15. BUILD ORDER
+
+Report after each step.
+
+1. `AppContainer`, `Application`, `AppDatabase`, `SettingsRepository`, `VolumeRepository`. No UI changes yet.
+2. `ZipRepository` — scan pipeline, `1.jpg` resolution, thumbnail pipeline, caching. Test via unit test or a debug screen against real zips before wiring to UI.
+3. `BrowserViewModel` + browser wiring — real scan, real thumbnails, real sort, real filter.
+4. Action sheet wiring — rename, delete, share, favorite. Copy/move/extract with progress.
+5. `SlideshowViewModel` + slideshow wiring — decode, page, gestures, resume, MediaStore save.
+6. `ContentsViewModel` + wiring.
+7. `SettingsViewModel` + wiring. Volume diagnostics screen. Storage overview screen.
+8. `WorkManager` jobs — scan, thumbnail warm, extract.
+9. `BroadcastReceiver` for media mount/unmount.
+10. Polish — error states, empty states, loading, cancellation checks, memory profile.
+
+---
+
+# 16. DEFINITION OF DONE
+
+- [ ] Every button in the UI does something real
+- [ ] Every list is populated from real data
+- [ ] Every setting persists and takes effect immediately
+- [ ] Every screen has loading, empty, and error states wired
+- [ ] No `TODO()` left in the codebase
+- [ ] No hardcoded sample data anywhere in `ui/`
+- [ ] No `Context` leaked into a ViewModel
+- [ ] No disk I/O on the main thread
+- [ ] No bitmap decoded at full resolution
+- [ ] No zip reopened per slideshow frame
+- [ ] Grid order and slideshow order always agree
+- [ ] `1.jpg` is always the thumbnail when it exists
+- [ ] One corrupt zip never breaks anything
+- [ ] All 3 testing sections above pass
+
+---
+
+# 17. ASK BEFORE
+
+- Adding any dependency beyond what's already in `build.gradle`
+- Changing the `1.jpg` resolution order
+- Changing the natural sort algorithm
+- Adding a new screen
+- Modifying `DesignTokens.kt`
+- Replacing manual DI with Hilt
+
+Otherwise: decide, comment why, move on.
+```
+
+---
+
+Two things I'd watch closely when the build comes back:
+
+The in-flight dedupe in the thumbnail pipeline. Agents almost always skip it, and then a fast scroll fires 12 identical decodes for the same card and the app stutters. Section 5.2 step 5 is the fix — make sure it's actually implemented, not just described.
+
+scan_cache reuse on unchanged files. If the agent re-opens every zip on every scan, cold start will be 30+ seconds instead of instant. The check is entry.sizeBytes == file.length() && entry.lastModified == file.lastModified() — one stat call, no zip open. That single optimization is the difference between "usable" and "I stopped using it."

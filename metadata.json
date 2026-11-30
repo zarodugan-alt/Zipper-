@@ -1,0 +1,6 @@
+{
+  "name": "ZipSlide",
+  "description": "Browse, organize, and view images inside ZIP archives as smooth interactive slideshows across internal storage, SD cards, and USB drives.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
