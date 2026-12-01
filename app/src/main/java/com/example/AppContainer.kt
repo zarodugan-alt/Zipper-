@@ -16,5 +16,5 @@ class AppContainer(app: Application) {
     val scanCache: ScanCacheDao by lazy { database.scanCacheDao() }
     val volumes: VolumeRepository by lazy { VolumeRepository(app) }
     val zips: ZipRepository by lazy { ZipRepository(app, settings, metaDao, volumes, scanCache) }
-    val works: WorkCoordinator by lazy { WorkCoordinator(app) }
+    val works: WorkCoordinator by lazy { WorkCoordinator(app) { force -> zips.requestScan(force) } }
 }

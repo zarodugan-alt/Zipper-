@@ -30,11 +30,22 @@ data class ZipItem(
     val isVolumeMounted: Boolean,
     val lastFrameIndex: Int = 0,
     val watchCount: Int = 0,
+    /** False while the archive has been found on disk but not yet opened/inspected. */
+    val inspected: Boolean = true,
+    /** Entry name of the resolved cover image, cached so thumbnails skip re-resolving. */
+    val coverEntry: String? = null,
+    /** Last time the user viewed this archive (0 = never). */
+    val lastOpenedAt: Long = 0L,
 )
 
 sealed interface ScanProgress {
     data object Idle : ScanProgress
-    data class Scanning(val volumesDone: Int, val volumesTotal: Int, val found: Int) : ScanProgress
+    data class Scanning(
+        val volumesDone: Int,
+        val volumesTotal: Int,
+        val found: Int,
+        val pending: Int = 0,
+    ) : ScanProgress
     data class Done(val total: Int, val elapsedMs: Long) : ScanProgress
     data class Failed(val error: Throwable) : ScanProgress
 }

@@ -23,6 +23,7 @@ import com.example.worker.ExtractWorker
 import com.example.worker.TransferStatus
 import com.example.worker.WorkCoordinator
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -57,6 +59,12 @@ data class BrowserState(
     val progressTitle: String = "",
     val sortSeed: Long = System.currentTimeMillis(),
     val error: String? = null,
+    /** False until the cached library has been read once (avoids flashing the empty state). */
+    val loaded: Boolean = false,
+    /** Archives the user is part-way through, most recent first. */
+    val continueItems: List<ZipItem> = emptyList(),
+    val totalBytes: Long = 0L,
+    val volumeCount: Int = 0,
 )
 
 sealed interface BrowserEvent {
@@ -112,8 +120,9 @@ class BrowserViewModel(
 ) : ViewModel() {
 
     private val searchQueryFlow = MutableStateFlow("")
+    // Clearing the query applies instantly; typing is debounced.
     private val debouncedQueryFlow = searchQueryFlow
-        .debounce(DesignTokens.Motion.SEARCH_DEBOUNCE_MS)
+        .debounce { if (it.isEmpty()) 0L else DesignTokens.Motion.SEARCH_DEBOUNCE_MS }
         .distinctUntilChanged()
 
     private val activeFilterFlow = MutableStateFlow(BrowserFilter.ALL)
@@ -136,9 +145,6 @@ class BrowserViewModel(
     private data class UiMetaBundle(
         val selected: Set<String>,
         val query: String,
-        val debouncedQuery: String,
-        val filter: BrowserFilter,
-        val sortSeed: Long,
     )
 
     private data class ModalBundle(
@@ -151,14 +157,22 @@ class BrowserViewModel(
         val error: String?,
     )
 
-    private val uiMetaFlow = combine(
-        selectedPathsFlow,
-        searchQueryFlow,
-        debouncedQueryFlow,
-        activeFilterFlow,
-        sortSeedFlow
-    ) { selected, query, debounced, filter, seed ->
-        UiMetaBundle(selected, query, debounced, filter, seed)
+    /** Result of the (potentially expensive) filter + sort pass, computed off the main thread. */
+    private data class ListBundle(
+        val items: List<ZipItem>,
+        val filtered: List<ZipItem>,
+        val continueItems: List<ZipItem>,
+        val totalBytes: Long,
+        val volumeCount: Int,
+        val filter: BrowserFilter,
+        val sortSeed: Long,
+    )
+
+    /** Natural-sort keys are cached per display name so re-sorts don't rebuild them. */
+    private val sortKeyCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private val uiMetaFlow = combine(selectedPathsFlow, searchQueryFlow) { selected, query ->
+        UiMetaBundle(selected, query)
     }
 
     private val modalFlow = combine(
@@ -180,37 +194,63 @@ class BrowserViewModel(
         )
     }
 
-    val state: StateFlow<BrowserState> = combine(
+    private val listFlow = combine(
         zips.observeCached(),
+        settings.settings,
+        debouncedQueryFlow,
+        activeFilterFlow,
+        sortSeedFlow
+    ) { items, appSettings, query, filter, seed ->
+        val filtered = computeFiltered(
+            items = items,
+            filter = filter,
+            query = query,
+            appSettings = appSettings,
+            sortSeed = seed
+        )
+        val continueItems = items
+            .filter { it.lastFrameIndex > 0 && it.imageCount > 1 && it.isVolumeMounted && it.lastOpenedAt > 0L }
+            .sortedByDescending { it.lastOpenedAt }
+            .take(12)
+        ListBundle(
+            items = items,
+            filtered = filtered,
+            continueItems = continueItems,
+            totalBytes = filtered.sumOf { it.sizeBytes },
+            volumeCount = filtered.asSequence().map { it.volumeId }.distinct().count(),
+            filter = filter,
+            sortSeed = seed
+        )
+    }.flowOn(Dispatchers.Default)
+
+    val state: StateFlow<BrowserState> = combine(
+        listFlow,
         zips.scanProgressFlow,
         settings.settings,
         uiMetaFlow,
         modalFlow
-    ) { items, scanProgress, appSettings, uiMeta, modals ->
-        val filtered = computeFiltered(
-            items = items,
-            filter = uiMeta.filter,
-            query = uiMeta.debouncedQuery,
-            appSettings = appSettings,
-            sortSeed = uiMeta.sortSeed
-        )
+    ) { list, scanProgress, appSettings, uiMeta, modals ->
         BrowserState(
-            items = items,
-            filtered = filtered,
+            items = list.items,
+            filtered = list.filtered,
             scanProgress = scanProgress,
             settings = appSettings,
             selectedPaths = uiMeta.selected,
             selectionMode = uiMeta.selected.isNotEmpty(),
             searchQuery = uiMeta.query,
-            activeFilter = uiMeta.filter,
+            activeFilter = list.filter,
             menuTarget = modals.menuTarget,
             infoTarget = modals.infoTarget,
             renameTarget = modals.renameTarget,
             deleteTarget = modals.deleteTarget,
             progressState = modals.progress,
             progressTitle = modals.progressTitle,
-            sortSeed = uiMeta.sortSeed,
-            error = modals.error
+            sortSeed = list.sortSeed,
+            error = modals.error,
+            loaded = true,
+            continueItems = list.continueItems,
+            totalBytes = list.totalBytes,
+            volumeCount = list.volumeCount
         )
     }.stateIn(
         scope = viewModelScope,
@@ -219,7 +259,7 @@ class BrowserViewModel(
     )
 
     init {
-        // Cold/warm start: show cached Room rows immediately and kick off background revalidation
+        // Show cached rows immediately and revalidate the library in the background.
         works.enqueueScan(replace = false)
     }
 
@@ -235,7 +275,7 @@ class BrowserViewModel(
                         if (event.item.isEncrypted) "Encrypted ZIP archives are not supported."
                         else "This archive appears corrupted."
                     )
-                } else if (event.item.imageCount == 0) {
+                } else if (event.item.inspected && event.item.imageCount == 0) {
                     viewModelScope.launch {
                         _effects.send(BrowserEffect.NavigateToContents(event.item.path))
                     }
@@ -278,12 +318,7 @@ class BrowserViewModel(
                 menuTargetFlow.value = null
                 viewModelScope.launch {
                     val existing = metaDao.get(event.item.path) ?: ZipMeta(path = event.item.path)
-                    metaDao.upsert(
-                        existing.copy(
-                            favorite = !existing.favorite,
-                            updatedAt = System.currentTimeMillis()
-                        )
-                    )
+                    metaDao.upsert(existing.copy(favorite = !existing.favorite))
                 }
             }
 
@@ -463,7 +498,7 @@ class BrowserViewModel(
                 viewModelScope.launch {
                     for (item in targets) {
                         val existing = metaDao.get(item.path) ?: ZipMeta(path = item.path)
-                        metaDao.upsert(existing.copy(favorite = true, updatedAt = System.currentTimeMillis()))
+                        metaDao.upsert(existing.copy(favorite = true))
                     }
                     emitMessage("Added ${targets.size} archive(s) to Favorites")
                 }
@@ -588,12 +623,12 @@ class BrowserViewModel(
 
         val comparator: Comparator<ZipItem> = when (appSettings.sortBy) {
             SortBy.NAME -> if (appSettings.naturalSort) {
-                compareBy { naturalKey(it.displayName) }
+                compareBy { sortKeyCache.getOrPut(it.displayName) { naturalKey(it.displayName) } }
             } else {
                 compareBy { it.displayName.lowercase() }
             }
-            SortBy.DATE_MODIFIED -> compareBy { it.lastModified }
-            SortBy.DATE_CREATED -> compareBy { it.lastModified }
+            SortBy.DATE_MODIFIED -> compareBy<ZipItem> { it.lastModified }.thenBy { it.displayName.lowercase() }
+            SortBy.DATE_CREATED -> compareBy<ZipItem> { it.lastModified }.thenBy { it.displayName.lowercase() }
             SortBy.SIZE -> compareBy { it.sizeBytes }
             SortBy.IMAGE_COUNT -> compareBy { it.imageCount }
             SortBy.RANDOM -> compareBy { it.displayName }

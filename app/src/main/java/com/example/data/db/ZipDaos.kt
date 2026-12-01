@@ -2,6 +2,7 @@ package com.example.data.db
 
 import androidx.room.Dao
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
@@ -42,6 +43,15 @@ interface ScanCacheDao {
 
     @Query("DELETE FROM scan_cache WHERE path = :path")
     suspend fun deleteByPath(path: String)
+
+    @Query("DELETE FROM scan_cache WHERE path IN (:paths)")
+    suspend fun deleteByPathsChunk(paths: List<String>)
+
+    @Transaction
+    suspend fun deleteByPaths(paths: List<String>) {
+        // SQLite caps bound variables (999 on older devices), so delete in chunks.
+        paths.chunked(500).forEach { deleteByPathsChunk(it) }
+    }
 
     @Query("DELETE FROM scan_cache WHERE path NOT IN (:live)")
     suspend fun pruneMissing(live: List<String>)

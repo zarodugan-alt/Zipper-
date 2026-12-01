@@ -1,7 +1,6 @@
 package com.example
 
 import android.app.Application
-import com.example.worker.WorkScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,9 +15,10 @@ class ZipSlideApp : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
-        appScope.launch {
+        appScope.launch(Dispatchers.Default) {
+            // VolumeRepository is created lazily off the main thread so app start stays fast.
             container.volumes.onMountChanged().collect {
-                WorkScheduler.enqueueScan(this@ZipSlideApp, replace = true)
+                container.zips.requestScan(force = true)
             }
         }
     }

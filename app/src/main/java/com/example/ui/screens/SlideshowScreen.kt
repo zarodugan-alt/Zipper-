@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -156,9 +157,20 @@ fun SlideshowScreen(
     ) {
         when {
             state.loading -> {
+                state.placeholder?.let { cover ->
+                    Image(
+                        bitmap = cover.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
                 CircularProgressIndicator(
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.align(Alignment.Center)
+                    strokeWidth = 2.dp,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(36.dp)
                 )
             }
 
@@ -435,7 +447,43 @@ fun SlideshowScreen(
                                     }
                             )
                         } else {
-                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                            val entryName = state.order.getOrNull(page)
+                            val placeholder = state.placeholder
+                            when {
+                                entryName != null && entryName in state.failedEntries -> {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Icon(
+                                            Icons.Filled.BrokenImage,
+                                            contentDescription = null,
+                                            tint = Color.White.copy(alpha = 0.5f),
+                                            modifier = Modifier.size(48.dp)
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Text(
+                                            text = "Can't display this image",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = Color.White.copy(alpha = 0.6f)
+                                        )
+                                    }
+                                }
+
+                                // While the first frame decodes, show the cached cover so the
+                                // viewer opens instantly instead of on a blank spinner.
+                                placeholder != null && page == state.currentIndex -> {
+                                    Image(
+                                        bitmap = placeholder.asImageBitmap(),
+                                        contentDescription = null,
+                                        contentScale = scaleType,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+
+                                else -> CircularProgressIndicator(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                            }
                         }
                     }
                 }

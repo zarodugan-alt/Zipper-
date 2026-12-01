@@ -2,49 +2,54 @@ package com.example.data.zip
 
 import android.app.Application
 import android.content.ContentValues
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.util.Log
 import android.util.LruCache
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import com.example.data.db.AppDatabase
 import com.example.data.db.ScanCacheDao
 import com.example.data.db.ScanCacheEntry
-import com.example.data.db.ZipMeta
 import com.example.data.db.ZipMetaDao
 import com.example.data.model.ExtractProgress
-import com.example.data.model.IMAGE_EXT
 import com.example.data.model.ScanProgress
 import com.example.data.model.Volume
 import com.example.data.model.ZipEntryInfo
 import com.example.data.model.ZipItem
 import com.example.data.model.ZipSlideError
 import com.example.data.model.ZipSource
-import com.example.data.model.isImageFileName
+import com.example.data.model.archiveBaseName
+import com.example.data.model.isArchiveFileName
+import com.example.data.model.isVisibleImageEntry
 import com.example.data.model.naturalKey
 import com.example.data.settings.AppSettings
 import com.example.data.settings.SettingsRepository
-import com.example.data.settings.VolumeFilter
 import com.example.data.volume.VolumeRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -52,19 +57,19 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.zip.ZipEntry
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipException
-import java.util.zip.ZipFile
-import java.util.zip.ZipInputStream
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ZipRepository(
@@ -76,21 +81,27 @@ class ZipRepository(
 ) {
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val scanDispatcher = Dispatchers.IO.limitedParallelism(4)
+    private val walkDispatcher = Dispatchers.IO.limitedParallelism(6)
+    private val inspectDispatcher = Dispatchers.IO.limitedParallelism(4)
     private val thumbDispatcher = Dispatchers.IO.limitedParallelism(4)
+    private val frameDispatcher = Dispatchers.IO.limitedParallelism(3)
 
     private val thumbDir: File by lazy {
         File(app.filesDir, "thumbs").apply { mkdirs() }
     }
 
     private val safTempDir: File by lazy {
-        File(app.cacheDir, "saf_zips").apply { mkdirs() }
+        File(app.cacheDir, "saf_zips").apply {
+            mkdirs()
+            // Clear copies left behind by a previous process.
+            listFiles()?.forEach { it.delete() }
+        }
     }
 
-    private val maxMemKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 8L).toInt().coerceAtLeast(4096)
+    private val maxMemKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 6L).toInt().coerceAtLeast(8 * 1024)
     private val memCache = object : LruCache<String, Bitmap>(maxMemKb) {
         override fun sizeOf(key: String, value: Bitmap): Int =
-            (value.byteCount / 1024).coerceAtLeast(1)
+            ((value.width.toLong() * value.height * 4L) / 1024L).toInt().coerceAtLeast(1)
     }
 
     private data class InFlightDecode(
@@ -102,7 +113,12 @@ class ZipRepository(
     private val inFlight = mutableMapOf<String, InFlightDecode>()
 
     private val _scanProgress = MutableStateFlow<ScanProgress>(ScanProgress.Idle)
-    val scanProgressFlow: Flow<ScanProgress> = _scanProgress
+    val scanProgressFlow: StateFlow<ScanProgress> = _scanProgress.asStateFlow()
+
+    private val scanLock = Any()
+    private var scanJob: Job? = null
+    private var rescanQueued = false
+    private var warmJob: Job? = null
 
     init {
         // Invalidate thumbnail cache when thumbnailPx changes in settings
@@ -111,120 +127,499 @@ class ZipRepository(
                 .map { it.thumbnailPx }
                 .distinctUntilChanged()
                 .drop(1)
-                .collect {
-                    clearCache()
-                }
+                .collect { clearCache() }
         }
     }
 
-    // --- scan ---
+    // =========================================================================================
+    // Scanning
+    // =========================================================================================
 
-    fun scan(): Flow<ScanProgress> = scan(targetVolumeId = null)
-
-    fun scanVolume(volumeId: String): Flow<ScanProgress> = scan(targetVolumeId = volumeId)
-
-    private fun scan(targetVolumeId: String?): Flow<ScanProgress> = flow {
-        val startMs = System.currentTimeMillis()
-        try {
-            val currentSettings = settings.settings.first()
-            val discovered = volumes.currentVolumes()
-            val allVolumes = buildScanTargets(discovered, currentSettings)
-
-            val targetVolumes = allVolumes.filter { vol ->
-                if (targetVolumeId != null) {
-                    vol.id == targetVolumeId
-                } else {
-                    when (currentSettings.volumeFilter) {
-                        VolumeFilter.ALL -> true
-                        VolumeFilter.INTERNAL -> vol.id == "primary"
-                        VolumeFilter.SD -> vol.id.startsWith("sdcard")
-                        VolumeFilter.USB -> vol.id.startsWith("usb")
-                    }
-                }
-            }.filter { it.isMounted && it.isReadable }
-
-            if (targetVolumes.isEmpty()) {
-                val done = ScanProgress.Done(total = 0, elapsedMs = System.currentTimeMillis() - startMs)
-                _scanProgress.value = done
-                emit(done)
-                return@flow
+    /**
+     * Starts a library scan in the app scope (no WorkManager scheduling delay). If a scan is
+     * already running and [force] is true, one more pass is queued so changes made meanwhile
+     * (e.g. a permission grant) are picked up.
+     */
+    fun requestScan(force: Boolean = true): Job {
+        synchronized(scanLock) {
+            val running = scanJob
+            if (running != null && running.isActive) {
+                if (force) rescanQueued = true
+                return running
             }
-
-            val existingByPath = scanCacheDao.getAll().associateBy { it.path }
-            val totalVols = targetVolumes.size
-            val doneVols = AtomicInteger(0)
-            val foundCount = AtomicInteger(0)
-
-            val initialProgress = ScanProgress.Scanning(0, totalVols, 0)
-            _scanProgress.value = initialProgress
-            emit(initialProgress)
-
-            val liveByVolume = coroutineScope {
-                targetVolumes.map { vol ->
-                    async(scanDispatcher) {
-                        val entries = scanSingleVolume(
-                            volume = vol,
-                            appSettings = currentSettings,
-                            existingByPath = existingByPath,
-                            onBatch = { batch ->
-                                scanCacheDao.upsertAll(batch)
-                                val totalFound = foundCount.addAndGet(batch.size)
-                                val prog = ScanProgress.Scanning(doneVols.get(), totalVols, totalFound)
-                                _scanProgress.value = prog
-                            }
-                        )
-                        val completed = doneVols.incrementAndGet()
-                        _scanProgress.value = ScanProgress.Scanning(completed, totalVols, foundCount.get())
-                        vol.id to entries.map { it.path }
-                    }
-                }.awaitAll()
-            }
-
-            // Prune missing files ONLY for volumes that were mounted and actually scanned.
-            // Unmounted volumes' scan_cache rows remain untouched.
-            for ((volId, livePaths) in liveByVolume) {
-                val existingForVol = scanCacheDao.pathsForVolume(volId)
-                val liveSet = livePaths.toHashSet()
-                val stale = existingForVol.filter { it !in liveSet }
-                for (stalePath in stale) {
-                    scanCacheDao.deleteByPath(stalePath)
+            val job = repoScope.launch {
+                while (true) {
+                    synchronized(scanLock) { rescanQueued = false }
+                    runScan(targetVolumeId = null)
+                    val again = synchronized(scanLock) { rescanQueued }
+                    if (!again) break
                 }
             }
-
-            // Also honor pruneMissing if all mounted volumes were scanned cleanly
-            val allRemaining = scanCacheDao.getAll()
-            sweepThumbnailCache(allRemaining, currentSettings.thumbnailPx)
-
-            val done = ScanProgress.Done(
-                total = foundCount.get(),
-                elapsedMs = System.currentTimeMillis() - startMs
-            )
-            _scanProgress.value = done
-            emit(done)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            val failed = ScanProgress.Failed(t)
-            _scanProgress.value = failed
-            emit(failed)
+            scanJob = job
+            return job
         }
-    }.flowOn(Dispatchers.IO)
+    }
+
+    fun scan(): Flow<ScanProgress> = flow {
+        requestScan(force = true).join()
+        emit(_scanProgress.value)
+    }
 
     suspend fun rescanNow() {
-        scan().collect { }
+        requestScan(force = true).join()
     }
 
     suspend fun rescanVolumeNow(volumeId: String) {
-        scanVolume(volumeId).collect { }
+        withContext(Dispatchers.IO) { runScan(targetVolumeId = volumeId) }
     }
+
+    private data class Candidate(
+        val path: String,
+        val volumeId: String,
+        val name: String,
+        val sizeBytes: Long,
+        val lastModified: Long,
+        val file: File?,
+        val docUri: Uri?,
+    )
+
+    /** Coalesces Room writes so the UI list updates a few times per second, not per file. */
+    private inner class BatchWriter {
+        private val mutex = Mutex()
+        private val buffer = ArrayList<ScanCacheEntry>(64)
+        private var lastFlush = System.currentTimeMillis()
+
+        suspend fun add(entry: ScanCacheEntry) {
+            val toWrite = mutex.withLock {
+                buffer.add(entry)
+                if (buffer.size >= 64 || System.currentTimeMillis() - lastFlush >= 300L) drainLocked() else null
+            }
+            if (toWrite != null) scanCacheDao.upsertAll(toWrite)
+        }
+
+        suspend fun flush() {
+            val toWrite = mutex.withLock { drainLocked() }
+            if (toWrite != null) scanCacheDao.upsertAll(toWrite)
+        }
+
+        private fun drainLocked(): List<ScanCacheEntry>? {
+            lastFlush = System.currentTimeMillis()
+            if (buffer.isEmpty()) return null
+            val copy = ArrayList(buffer)
+            buffer.clear()
+            return copy
+        }
+    }
+
+    private suspend fun runScan(targetVolumeId: String?) {
+        val startMs = System.currentTimeMillis()
+        warmJob?.cancel()
+        try {
+            coroutineScope {
+                val appSettings = settings.settings.first()
+                val discovered = volumes.currentVolumes()
+                val targets = buildScanTargets(discovered, appSettings)
+                    .filter { targetVolumeId == null || it.id == targetVolumeId }
+                    .filter { it.isMounted && it.isReadable }
+
+                if (targets.isEmpty()) {
+                    _scanProgress.value = ScanProgress.Done(0, System.currentTimeMillis() - startMs)
+                    return@coroutineScope
+                }
+
+                val existing = scanCacheDao.getAll().associateBy { it.path }
+                val seen = ConcurrentHashMap.newKeySet<String>()
+                val completedVolumes = ConcurrentHashMap.newKeySet<String>()
+                val found = AtomicInteger(0)
+                val pending = AtomicInteger(0)
+                val volumesDone = AtomicInteger(0)
+                val lastPublish = AtomicLong(0L)
+                val writer = BatchWriter()
+                val inspectQueue = Channel<Candidate>(Channel.UNLIMITED)
+
+                fun publish(force: Boolean = false) {
+                    val now = System.currentTimeMillis()
+                    if (!force && now - lastPublish.get() < 120L) return
+                    lastPublish.set(now)
+                    _scanProgress.value = ScanProgress.Scanning(
+                        volumesDone = volumesDone.get(),
+                        volumesTotal = targets.size,
+                        found = found.get(),
+                        pending = pending.get()
+                    )
+                }
+                publish(force = true)
+
+                // Periodic flush so a handful of finds show up even while the walk continues.
+                val ticker = launch {
+                    while (isActive) {
+                        delay(350L)
+                        writer.flush()
+                        publish(force = true)
+                    }
+                }
+
+                // Phase 2: inspect new/changed archives in parallel.
+                val inspectors = List(4) {
+                    launch(inspectDispatcher) {
+                        for (c in inspectQueue) {
+                            val entry = inspect(c)
+                            writer.add(entry)
+                            pending.decrementAndGet()
+                            publish()
+                        }
+                    }
+                }
+
+                // Phase 1: discovery. Every file found is written immediately (uninspected) so
+                // the library fills in as fast as the disk can be listed.
+                val onCandidate: suspend (Candidate) -> Unit = handler@{ c ->
+                    if (!seen.add(c.path)) return@handler
+                    found.incrementAndGet()
+                    val cached = existing[c.path]
+                    val unchanged = cached != null && cached.inspected &&
+                        cached.sizeBytes == c.sizeBytes && cached.lastModified == c.lastModified
+                    if (unchanged) {
+                        if (cached!!.volumeId != c.volumeId || cached.fileName != c.name) {
+                            writer.add(cached.copy(volumeId = c.volumeId, fileName = c.name))
+                        }
+                    } else {
+                        writer.add(
+                            ScanCacheEntry(
+                                path = c.path,
+                                volumeId = c.volumeId,
+                                fileName = c.name,
+                                sizeBytes = c.sizeBytes,
+                                lastModified = c.lastModified,
+                                imageCount = cached?.imageCount ?: 0,
+                                hasCover = false,
+                                isEncrypted = false,
+                                isCorrupt = false,
+                                scannedAt = System.currentTimeMillis(),
+                                inspected = false,
+                                coverEntry = null
+                            )
+                        )
+                        pending.incrementAndGet()
+                        inspectQueue.send(c)
+                    }
+                    publish()
+                }
+
+                // MediaStore knows about most files already: query it first for instant results.
+                val mediaStoreJob = launch(walkDispatcher) {
+                    runCatching { mediaStoreCandidates(targets, appSettings) }
+                        .onFailure { if (it is CancellationException) throw it; Log.w(TAG, "MediaStore query failed", it) }
+                        .getOrNull()
+                        .orEmpty()
+                        .forEach { onCandidate(it) }
+                }
+
+                // Then walk the filesystem for anything MediaStore has not indexed.
+                val walkers = targets.map { vol ->
+                    launch(walkDispatcher) {
+                        try {
+                            val root = vol.root
+                            if (root != null && vol.permissionPath == "Direct") {
+                                walkDirect(vol, root, appSettings, onCandidate)
+                            } else if (vol.safUri != null) {
+                                walkSaf(vol, vol.safUri, appSettings, onCandidate)
+                            }
+                            completedVolumes.add(vol.id)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "Walking ${vol.id} failed", t)
+                        } finally {
+                            volumesDone.incrementAndGet()
+                            publish(force = true)
+                        }
+                    }
+                }
+
+                walkers.joinAll()
+                mediaStoreJob.join()
+                inspectQueue.close()
+                inspectors.joinAll()
+                ticker.cancelAndJoin()
+                writer.flush()
+
+                // Prune rows that disappeared — only for volumes that were walked completely.
+                for (volId in completedVolumes) {
+                    val stale = scanCacheDao.pathsForVolume(volId).filter { it !in seen }
+                    if (stale.isNotEmpty()) scanCacheDao.deleteByPaths(stale)
+                }
+
+                if (targetVolumeId == null) {
+                    sweepThumbnailCache(scanCacheDao.getAll(), appSettings.thumbnailPx)
+                }
+
+                _scanProgress.value = ScanProgress.Done(
+                    total = found.get(),
+                    elapsedMs = System.currentTimeMillis() - startMs
+                )
+                startWarmThumbnails()
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.e(TAG, "Scan failed", t)
+            _scanProgress.value = ScanProgress.Failed(t)
+        }
+    }
+
+    private suspend fun walkDirect(
+        vol: Volume,
+        root: File,
+        appSettings: AppSettings,
+        onFound: suspend (Candidate) -> Unit
+    ) = coroutineScope {
+        val maxDepth = if (appSettings.includeSubfolders) MAX_DEPTH else 0
+        val top = root.listFiles() ?: return@coroutineScope
+        for (child in top) {
+            val name = child.name
+            if (!appSettings.showHidden && name.startsWith(".")) continue
+            if (isArchiveFileName(name) && child.isFile) {
+                onFound(directCandidate(child, vol.id))
+                continue
+            }
+            if (maxDepth == 0 || isSkippedDir(root, name)) continue
+            if (!child.isDirectory) continue
+            // Fan out over top-level folders so large trees are listed in parallel.
+            launch(walkDispatcher) {
+                walkDirectInner(child, 1, maxDepth, appSettings.showHidden, vol.id, onFound)
+            }
+        }
+    }
+
+    private suspend fun walkDirectInner(
+        dir: File,
+        depth: Int,
+        maxDepth: Int,
+        showHidden: Boolean,
+        volumeId: String,
+        onFound: suspend (Candidate) -> Unit
+    ) {
+        currentCoroutineContext().ensureActive()
+        val children = dir.listFiles() ?: return
+        for (child in children) {
+            val name = child.name
+            if (!showHidden && name.startsWith(".")) continue
+            if (isArchiveFileName(name) && child.isFile) {
+                onFound(directCandidate(child, volumeId))
+                continue
+            }
+            if (depth >= maxDepth || isSkippedDir(dir, name)) continue
+            if (child.isDirectory) {
+                walkDirectInner(child, depth + 1, maxDepth, showHidden, volumeId, onFound)
+            }
+        }
+    }
+
+    /** Android/data and Android/obb are unreadable on modern Android; Android/media is kept
+     *  because WhatsApp and Telegram store received documents there. */
+    private fun isSkippedDir(parent: File, name: String): Boolean =
+        (parent.name == "Android" && (name == "data" || name == "obb")) ||
+            name == ".thumbnails" || name == "LOST.DIR" || name == ".Trash" || name == ".trash"
+
+    private fun directCandidate(file: File, volumeId: String) = Candidate(
+        path = file.absolutePath,
+        volumeId = volumeId,
+        name = file.name,
+        sizeBytes = file.length(),
+        lastModified = file.lastModified(),
+        file = file,
+        docUri = null
+    )
+
+    private fun mediaStoreCandidates(targets: List<Volume>, appSettings: AppSettings): List<Candidate> {
+        if (!volumes.hasAllFilesAccess()) return emptyList()
+        val directVolumes = targets.filter { it.root != null && it.permissionPath == "Direct" }
+        if (directVolumes.isEmpty()) return emptyList()
+
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Files.getContentUri("external")
+        }
+        @Suppress("DEPRECATION")
+        val dataCol = MediaStore.Files.FileColumns.DATA
+        val selection = "$dataCol LIKE ? OR $dataCol LIKE ?"
+        val args = arrayOf("%.zip", "%.cbz")
+        val maxDepth = if (appSettings.includeSubfolders) MAX_DEPTH else 0
+
+        val out = ArrayList<Candidate>()
+        app.contentResolver.query(collection, arrayOf(dataCol), selection, args, null)?.use { c ->
+            val idx = c.getColumnIndexOrThrow(dataCol)
+            while (c.moveToNext()) {
+                val path = c.getString(idx) ?: continue
+                if (!isArchiveFileName(path)) continue
+                val vol = directVolumes
+                    .filter { path.startsWith(it.root!!.absolutePath + "/") }
+                    .maxByOrNull { it.root!!.absolutePath.length } ?: continue
+                val rel = path.removePrefix(vol.root!!.absolutePath + "/")
+                val segments = rel.split('/')
+                if (segments.size - 1 > maxDepth) continue
+                if (!appSettings.showHidden && segments.any { it.startsWith(".") }) continue
+                if (rel.startsWith("Android/data/") || rel.startsWith("Android/obb/")) continue
+                val file = File(path)
+                if (!file.isFile) continue
+                out.add(directCandidate(file, vol.id))
+            }
+        }
+        return out
+    }
+
+    /**
+     * Walks a SAF tree with one children query per directory. (DocumentFile issues a separate
+     * provider query for every name/size/type lookup, which is orders of magnitude slower.)
+     */
+    private suspend fun walkSaf(
+        vol: Volume,
+        treeUri: Uri,
+        appSettings: AppSettings,
+        onFound: suspend (Candidate) -> Unit
+    ) {
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val maxDepth = if (appSettings.includeSubfolders) MAX_DEPTH else 0
+        val stack = ArrayDeque<Pair<String, Int>>()
+        stack.addLast(rootDocId to 0)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        )
+        while (stack.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            val (docId, depth) = stack.removeLast()
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+            val found = ArrayList<Candidate>()
+            runCatching {
+                app.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0) ?: continue
+                        val name = c.getString(1) ?: continue
+                        val mime = c.getString(2)
+                        if (!appSettings.showHidden && name.startsWith(".")) continue
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            if (depth < maxDepth && name != "data" && name != "obb" && name != ".thumbnails") {
+                                stack.addLast(id to depth + 1)
+                            }
+                        } else if (isArchiveFileName(name)) {
+                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
+                            found.add(
+                                Candidate(
+                                    path = docUri.toString(),
+                                    volumeId = vol.id,
+                                    name = name,
+                                    sizeBytes = if (c.isNull(3)) 0L else c.getLong(3),
+                                    lastModified = if (c.isNull(4)) 0L else c.getLong(4),
+                                    file = null,
+                                    docUri = docUri
+                                )
+                            )
+                        }
+                    }
+                }
+            }.onFailure { Log.w(TAG, "SAF listing failed for $childrenUri", it) }
+            for (candidate in found) onFound(candidate)
+        }
+    }
+
+    private fun inspect(c: Candidate): ScanCacheEntry {
+        var imageCount = 0
+        var hasCover = false
+        var isEncrypted = false
+        var isCorrupt = false
+        var cover: String? = null
+
+        val source: ZipSource = if (c.file != null) ZipSource.Direct(c.file) else ZipSource.Saf(c.docUri!!, c.name)
+        try {
+            val handle = openHandle(source, allowTempCopy = false)
+            if (handle != null) {
+                handle.use { h ->
+                    val names = h.imageNames
+                    imageCount = names.size
+                    cover = ZipIo.resolveCoverName(names)
+                    hasCover = cover != null
+                    // Probe one entry so unsupported compression / encryption is caught now.
+                    val probe = cover ?: h.entries.firstOrNull { !it.isDirectory }?.name
+                    if (probe != null) h.openStream(probe)?.use { it.read() }
+                }
+            } else {
+                // SAF provider without seekable file descriptors: stream the archive once.
+                val names = ArrayList<String>()
+                ZipIo.stream({ app.contentResolver.openInputStream(c.docUri!!) }) { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (isVisibleImageEntry(entry.name, entry.isDirectory)) names.add(entry.name)
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                } ?: run { isCorrupt = true }
+                imageCount = names.size
+                cover = ZipIo.resolveCoverName(names)
+                hasCover = cover != null
+            }
+        } catch (t: Throwable) {
+            if (ZipIo.isEncryptedError(t)) isEncrypted = true else isCorrupt = true
+        }
+
+        return ScanCacheEntry(
+            path = c.path,
+            volumeId = c.volumeId,
+            fileName = c.name,
+            sizeBytes = c.sizeBytes,
+            lastModified = c.lastModified,
+            imageCount = imageCount,
+            hasCover = hasCover,
+            isEncrypted = isEncrypted,
+            isCorrupt = isCorrupt,
+            scannedAt = System.currentTimeMillis(),
+            inspected = true,
+            coverEntry = cover
+        )
+    }
+
+    private fun buildScanTargets(discovered: List<Volume>, appSettings: AppSettings): List<Volume> {
+        val list = discovered.toMutableList()
+        val knownSafs = list.mapNotNull { it.safUri?.toString() }.toSet()
+        for (rawUri in appSettings.customScanRoots) {
+            if (rawUri in knownSafs) continue
+            val uri = Uri.parse(rawUri)
+            val doc = runCatching { DocumentFile.fromTreeUri(app, uri) }.getOrNull()
+            val isReadable = runCatching { doc?.canRead() == true }.getOrDefault(false)
+            val label = runCatching { doc?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Custom folder"
+            list.add(
+                Volume(
+                    id = "saf:${rawUri.hashCode().toUInt().toString(16)}",
+                    label = label,
+                    root = null,
+                    safUri = uri,
+                    isRemovable = false,
+                    isMounted = isReadable,
+                    isReadable = isReadable,
+                    permissionPath = if (isReadable) "SAF" else "None"
+                )
+            )
+        }
+        // A volume that is directly readable makes SAF folders inside it redundant.
+        return list
+    }
+
+    // =========================================================================================
+    // Library observation
+    // =========================================================================================
 
     fun observeCached(): Flow<List<ZipItem>> {
         return combine(
             scanCacheDao.observeAll(),
             metaDao.observeAll(),
             volumes.observeVolumes(),
-            settings.settings
-        ) { cacheEntries, metas, currentVolumes, currentSettings ->
+            settings.settings.map { it.customScanRoots }.distinctUntilChanged()
+        ) { cacheEntries, metas, currentVolumes, customRoots ->
             val metaByPath = metas.associateBy { it.path }
             val volumeById = currentVolumes.associateBy { it.id }
 
@@ -232,44 +627,51 @@ class ZipRepository(
                 val meta = metaByPath[entry.path]
                 val vol = volumeById[entry.volumeId]
                 val isSaf = entry.path.startsWith("content://")
-                val source = if (isSaf) {
-                    ZipSource.Saf(Uri.parse(entry.path), entry.fileName)
-                } else {
-                    ZipSource.Direct(File(entry.path))
-                }
-
-                // Check whether custom SAF root or mounted volume is currently mounted/readable
                 val isMounted = when {
                     vol != null -> vol.isMounted && vol.isReadable
-                    isSaf -> currentSettings.customScanRoots.any { rootStr ->
-                        entry.path.startsWith(rootStr) ||
-                            runCatching {
-                                DocumentFile.fromSingleUri(app, Uri.parse(entry.path))?.exists() == true
-                            }.getOrDefault(false)
-                    }
+                    isSaf -> customRoots.any { entry.path.startsWith(it) }
                     else -> false
                 }
-
-                ZipItem(
-                    path = entry.path,
-                    displayName = entry.fileName,
-                    source = source,
-                    volumeId = entry.volumeId,
-                    sizeBytes = entry.sizeBytes,
-                    lastModified = entry.lastModified,
-                    imageCount = entry.imageCount,
-                    hasCover = entry.hasCover,
-                    isEncrypted = entry.isEncrypted,
-                    isCorrupt = entry.isCorrupt,
+                entry.toZipItem(
                     favorite = meta?.favorite == true,
-                    isVolumeMounted = isMounted,
                     lastFrameIndex = meta?.lastFrameIndex ?: 0,
-                    watchCount = meta?.watchCount ?: 0
+                    watchCount = meta?.watchCount ?: 0,
+                    lastOpenedAt = meta?.updatedAt ?: 0L,
+                    isMounted = isMounted
                 )
             }
         }
             .distinctUntilChanged()
-            .flowOn(Dispatchers.IO)
+            .flowOn(Dispatchers.Default)
+    }
+
+    private fun ScanCacheEntry.toZipItem(
+        favorite: Boolean,
+        lastFrameIndex: Int,
+        watchCount: Int,
+        lastOpenedAt: Long,
+        isMounted: Boolean
+    ): ZipItem {
+        val isSaf = path.startsWith("content://")
+        return ZipItem(
+            path = path,
+            displayName = fileName,
+            source = if (isSaf) ZipSource.Saf(Uri.parse(path), fileName) else ZipSource.Direct(File(path)),
+            volumeId = volumeId,
+            sizeBytes = sizeBytes,
+            lastModified = lastModified,
+            imageCount = imageCount,
+            hasCover = hasCover,
+            isEncrypted = isEncrypted,
+            isCorrupt = isCorrupt,
+            favorite = favorite,
+            isVolumeMounted = isMounted,
+            lastFrameIndex = lastFrameIndex,
+            watchCount = watchCount,
+            inspected = inspected,
+            coverEntry = coverEntry,
+            lastOpenedAt = lastOpenedAt
+        )
     }
 
     suspend fun getZipItem(path: String): ZipItem? = withContext(Dispatchers.IO) {
@@ -277,45 +679,100 @@ class ZipRepository(
         val meta = metaDao.get(path)
         val vol = volumes.volumeFor(path)
         val isSaf = path.startsWith("content://")
-        val source = if (isSaf) {
-            ZipSource.Saf(Uri.parse(path), entry.fileName)
-        } else {
-            ZipSource.Direct(File(path))
-        }
-        ZipItem(
-            path = entry.path,
-            displayName = entry.fileName,
-            source = source,
-            volumeId = entry.volumeId,
-            sizeBytes = entry.sizeBytes,
-            lastModified = entry.lastModified,
-            imageCount = entry.imageCount,
-            hasCover = entry.hasCover,
-            isEncrypted = entry.isEncrypted,
-            isCorrupt = entry.isCorrupt,
+        entry.toZipItem(
             favorite = meta?.favorite == true,
-            isVolumeMounted = vol?.let { it.isMounted && it.isReadable } ?: isSaf,
             lastFrameIndex = meta?.lastFrameIndex ?: 0,
-            watchCount = meta?.watchCount ?: 0
+            watchCount = meta?.watchCount ?: 0,
+            lastOpenedAt = meta?.updatedAt ?: 0L,
+            isMounted = vol?.let { it.isMounted && it.isReadable } ?: isSaf
         )
     }
 
-    // --- thumbnail ---
+    // =========================================================================================
+    // Archive access
+    // =========================================================================================
 
-    suspend fun thumbnail(zip: ZipItem, px: Int): Bitmap? {
+    /**
+     * Opens an archive for random access. SAF documents are opened through their file
+     * descriptor (no copy); if the provider cannot supply a seekable descriptor we either stage
+     * a temp copy ([allowTempCopy]) or return null so callers can fall back to streaming.
+     */
+    private fun openHandle(source: ZipSource, allowTempCopy: Boolean): ZipHandle? {
+        return when (source) {
+            is ZipSource.Direct -> ZipIo.open(source.file)
+            is ZipSource.Saf -> {
+                val pfd = runCatching { app.contentResolver.openFileDescriptor(source.uri, "r") }.getOrNull()
+                if (pfd != null) {
+                    try {
+                        return ZipIo.open(File("/proc/self/fd/${pfd.fd}"), pfd = pfd)
+                    } catch (t: Throwable) {
+                        runCatching { pfd.close() }
+                        if (ZipIo.isEncryptedError(t)) throw t
+                    }
+                }
+                if (!allowTempCopy) return null
+                val temp = File(safTempDir, "z_${source.uri.toString().hashCode().toUInt().toString(16)}_${System.nanoTime()}.zip")
+                val input = app.contentResolver.openInputStream(source.uri)
+                    ?: throw ZipSlideError.SafAccessLost(source.uri)
+                input.use { ins -> FileOutputStream(temp).use { out -> ins.copyTo(out, 256 * 1024) } }
+                try {
+                    ZipIo.open(temp, tempFile = temp)
+                } catch (t: Throwable) {
+                    temp.delete()
+                    throw t
+                }
+            }
+        }
+    }
+
+    private fun mapOpenError(zip: ZipItem, t: Throwable): Throwable = when {
+        t is ZipSlideError -> t
+        t is CancellationException -> t
+        ZipIo.isEncryptedError(t) -> ZipSlideError.EncryptedZip(zip.path)
+        t is ZipException -> ZipSlideError.CorruptZip(zip.path, t)
+        t is SecurityException -> ZipSlideError.PermissionDenied(zip.path)
+        t is java.io.FileNotFoundException -> ZipSlideError.FileNotFound(zip.path)
+        else -> ZipSlideError.CorruptZip(zip.path, t)
+    }
+
+    private fun checkDirectReadable(zip: ZipItem) {
+        val src = zip.source
+        if (src is ZipSource.Direct) {
+            if (!src.file.exists()) throw ZipSlideError.FileNotFound(zip.path)
+            if (!src.file.canRead()) throw ZipSlideError.PermissionDenied(zip.path)
+        }
+    }
+
+    // =========================================================================================
+    // Thumbnails
+    // =========================================================================================
+
+    /** Memory-cache lookup only — safe to call from the main thread. */
+    fun peekThumbnail(zip: ZipItem, px: Int): Bitmap? =
+        memCache.get(thumbHash(zip.path, zip.lastModified, zip.sizeBytes, px))
+
+    suspend fun thumbnail(zip: ZipItem, px: Int): Bitmap? = thumbnailInternal(zip, px, cacheInMemory = true)
+
+    private suspend fun thumbnailInternal(zip: ZipItem, px: Int, cacheInMemory: Boolean): Bitmap? {
         if (zip.isCorrupt || zip.isEncrypted) return null
         currentCoroutineContext().ensureActive()
 
         val hash = thumbHash(zip.path, zip.lastModified, zip.sizeBytes, px)
 
-        // 1. Memory cache
         memCache.get(hash)?.let { return it }
 
-        // 2. Disk cache
         val diskFile = thumbFile(hash)
         if (diskFile.exists() && diskFile.length() > 0L) {
+            if (!cacheInMemory) return null
             val decoded = withContext(thumbDispatcher) {
-                runCatching { BitmapFactory.decodeFile(diskFile.absolutePath) }.getOrNull()
+                runCatching {
+                    val opts = BitmapFactory.Options()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        opts.inPreferredConfig = Bitmap.Config.HARDWARE
+                    }
+                    BitmapFactory.decodeFile(diskFile.absolutePath, opts)
+                        ?: BitmapFactory.decodeFile(diskFile.absolutePath)
+                }.getOrNull()
             }
             if (decoded != null) {
                 memCache.put(hash, decoded)
@@ -323,7 +780,6 @@ class ZipRepository(
             }
         }
 
-        // 3. Dedupe in-flight requests with cancellation-aware ref counting
         val entry = inFlightMutex.withLock {
             val existing = inFlight[hash]
             if (existing != null && existing.deferred.isActive) {
@@ -341,23 +797,21 @@ class ZipRepository(
             }
         }
 
-        return try {
+        val bitmap = try {
             entry.deferred.await()
         } finally {
             withContext(NonCancellable) {
                 inFlightMutex.withLock {
                     entry.waiters--
                     if (entry.waiters <= 0) {
-                        if (inFlight[hash] === entry) {
-                            inFlight.remove(hash)
-                        }
-                        if (entry.deferred.isActive) {
-                            entry.deferred.cancel()
-                        }
+                        if (inFlight[hash] === entry) inFlight.remove(hash)
+                        if (entry.deferred.isActive) entry.deferred.cancel()
                     }
                 }
             }
         }
+        if (bitmap != null && cacheInMemory) memCache.put(hash, bitmap)
+        return bitmap
     }
 
     private suspend fun generateAndCacheThumbnail(
@@ -367,194 +821,264 @@ class ZipRepository(
         diskFile: File
     ): Bitmap? {
         currentCoroutineContext().ensureActive()
-
-        val bytes = when (val src = zip.source) {
-            is ZipSource.Direct -> readCoverBytesFromDirect(src.file)
-            is ZipSource.Saf -> readCoverBytesFromSaf(src.uri)
-        } ?: return null
+        val bytes = readCoverBytes(zip) ?: return null
 
         currentCoroutineContext().ensureActive()
-        val bitmap = decodeSampled(bytes, px) ?: return null
+        val bitmap = ZipIo.decode(bytes, ZipIo.thumbScale(px), hardware = false) ?: return null
 
         currentCoroutineContext().ensureActive()
-        // Atomic write: .tmp then rename
         val tmpFile = File(thumbDir, "$hash.jpg.tmp")
         val wrote = runCatching {
             FileOutputStream(tmpFile).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
             }
             if (diskFile.exists()) diskFile.delete()
             tmpFile.renameTo(diskFile)
         }.getOrDefault(false)
-        if (!wrote && tmpFile.exists()) {
-            tmpFile.delete()
-        }
-
-        memCache.put(hash, bitmap)
+        if (!wrote && tmpFile.exists()) tmpFile.delete()
         return bitmap
     }
 
-    // --- entries ---
+    private fun readCoverBytes(zip: ZipItem): ByteArray? {
+        try {
+            val handle = openHandle(zip.source, allowTempCopy = false)
+            if (handle != null) {
+                return handle.use { h ->
+                    val name = zip.coverEntry?.takeIf { h.has(it) }
+                        ?: ZipIo.resolveCoverName(h.imageNames)
+                        ?: return@use null
+                    h.readBytes(name)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            if (zip.source is ZipSource.Direct) return null
+        }
+        val src = zip.source as? ZipSource.Saf ?: return null
+        return readCoverBytesFromSafStream(src.uri, zip.coverEntry)
+    }
+
+    private fun readCoverBytesFromSafStream(uri: Uri, knownCover: String?): ByteArray? = runCatching {
+        val candidates = ArrayList<Pair<String, ByteArray>>()
+        ZipIo.stream({ app.contentResolver.openInputStream(uri) }) { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val name = entry.name
+                if (isVisibleImageEntry(name, entry.isDirectory)) {
+                    if (knownCover != null && name == knownCover) return@stream zis.readBytes()
+                    if (name.substringAfterLast('/').equals("1.jpg", ignoreCase = true)) {
+                        return@stream zis.readBytes()
+                    }
+                    if (candidates.size < 24 || name.substringAfterLast('/').startsWith("1.")) {
+                        candidates.add(name to zis.readBytes())
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+            val chosen = ZipIo.resolveCoverName(candidates.map { it.first })
+            candidates.firstOrNull { it.first == chosen }?.second
+        }
+    }.getOrNull()
+
+    private fun thumbHash(path: String, lastModified: Long, sizeBytes: Long, px: Int): String =
+        "${path}|$lastModified|$sizeBytes|$px".hashCode().toUInt().toString(16)
+
+    private fun thumbFile(hash: String): File = File(thumbDir, "$hash.jpg")
+
+    private suspend fun invalidateThumb(path: String, lastModified: Long, sizeBytes: Long) {
+        val activePx = runCatching { settings.settings.first().thumbnailPx }.getOrDefault(512)
+        val commonSizes = setOf(192, 256, 384, 512, 768, 1024, activePx)
+        for (px in commonSizes) {
+            val hash = thumbHash(path, lastModified, sizeBytes, px)
+            memCache.remove(hash)
+            thumbFile(hash).delete()
+        }
+    }
+
+    private fun sweepThumbnailCache(entries: List<ScanCacheEntry>, currentPx: Int) {
+        val validNames = HashSet<String>(entries.size * 8)
+        val pxSet = setOf(currentPx, 192, 256, 384, 512, 768, 1024)
+        for (entry in entries) {
+            for (px in pxSet) {
+                validNames.add("${thumbHash(entry.path, entry.lastModified, entry.sizeBytes, px)}.jpg")
+            }
+        }
+        thumbDir.listFiles()?.forEach { file ->
+            if (file.name !in validNames) file.delete()
+        }
+    }
+
+    private fun startWarmThumbnails() {
+        warmJob?.cancel()
+        warmJob = repoScope.launch {
+            delay(1500L) // let on-screen thumbnails go first
+            runCatching { warmMissingThumbnails() }
+        }
+    }
+
+    /** Pre-generates disk thumbnails for archives that don't have one yet (one at a time). */
+    suspend fun warmMissingThumbnails(onProgress: ((Int, Int) -> Unit)? = null) =
+        withContext(Dispatchers.IO) {
+            val px = settings.settings.first().thumbnailPx
+            val metaByPath = metaDao.observeAll().first().associateBy { it.path }
+            val pending = scanCacheDao.getAll()
+                .filter { it.inspected && it.hasCover && !it.isCorrupt && !it.isEncrypted }
+                .filter { !thumbFile(thumbHash(it.path, it.lastModified, it.sizeBytes, px)).exists() }
+                .map { e ->
+                    e.toZipItem(
+                        favorite = metaByPath[e.path]?.favorite == true,
+                        lastFrameIndex = 0,
+                        watchCount = 0,
+                        lastOpenedAt = 0L,
+                        isMounted = true
+                    )
+                }
+            val total = pending.size
+            pending.forEachIndexed { idx, item ->
+                currentCoroutineContext().ensureActive()
+                runCatching { thumbnailInternal(item, px, cacheInMemory = false) }
+                onProgress?.invoke(idx + 1, total)
+            }
+        }
+
+    // =========================================================================================
+    // Entries
+    // =========================================================================================
 
     suspend fun listEntries(zip: ZipItem): List<ZipEntryInfo> = withContext(Dispatchers.IO) {
-        when (val src = zip.source) {
-            is ZipSource.Direct -> {
-                if (!src.file.exists()) throw ZipSlideError.FileNotFound(zip.path)
-                if (!src.file.canRead()) throw ZipSlideError.PermissionDenied(zip.path)
-                try {
-                    ZipFile(src.file).use { zf ->
-                        zf.entries().asSequence()
-                            .filter { !it.name.startsWith("__MACOSX/") }
-                            .map { entry ->
-                                ZipEntryInfo(
-                                    name = entry.name,
-                                    isDirectory = entry.isDirectory,
-                                    sizeBytes = entry.size.coerceAtLeast(0L),
-                                    compressedSize = entry.compressedSize.coerceAtLeast(0L)
-                                )
-                            }
-                            .toList()
+        checkDirectReadable(zip)
+        val handle = try {
+            openHandle(zip.source, allowTempCopy = false)
+        } catch (t: Throwable) {
+            throw mapOpenError(zip, t)
+        }
+        if (handle != null) {
+            return@withContext handle.use { h ->
+                h.entries.asSequence()
+                    .filter { !it.name.startsWith("__MACOSX/") }
+                    .map {
+                        ZipEntryInfo(
+                            name = it.name,
+                            isDirectory = it.isDirectory,
+                            sizeBytes = it.size.coerceAtLeast(0L),
+                            compressedSize = it.compressedSize.coerceAtLeast(0L)
+                        )
                     }
-                } catch (ze: ZipException) {
-                    if (ze.message?.contains("encrypted", ignoreCase = true) == true) {
-                        throw ZipSlideError.EncryptedZip(zip.path)
-                    }
-                    throw ZipSlideError.CorruptZip(zip.path, ze)
-                }
+                    .toList()
             }
-
-            is ZipSource.Saf -> {
-                val input = app.contentResolver.openInputStream(src.uri)
-                    ?: throw ZipSlideError.SafAccessLost(src.uri)
-                try {
-                    ZipInputStream(input).use { zis ->
-                        val list = ArrayList<ZipEntryInfo>()
-                        var entry = zis.nextEntry
-                        while (entry != null) {
-                            if (!entry.name.startsWith("__MACOSX/")) {
-                                list.add(
-                                    ZipEntryInfo(
-                                        name = entry.name,
-                                        isDirectory = entry.isDirectory,
-                                        sizeBytes = entry.size.coerceAtLeast(0L),
-                                        compressedSize = entry.compressedSize.coerceAtLeast(0L)
-                                    )
-                                )
-                            }
-                            zis.closeEntry()
-                            entry = zis.nextEntry
-                        }
-                        list
+        }
+        val src = zip.source as ZipSource.Saf
+        try {
+            ZipIo.stream({ app.contentResolver.openInputStream(src.uri) }) { zis ->
+                val list = ArrayList<ZipEntryInfo>()
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.name.startsWith("__MACOSX/")) {
+                        list.add(
+                            ZipEntryInfo(
+                                name = entry.name,
+                                isDirectory = entry.isDirectory,
+                                sizeBytes = entry.size.coerceAtLeast(0L),
+                                compressedSize = entry.compressedSize.coerceAtLeast(0L)
+                            )
+                        )
                     }
-                } catch (ze: ZipException) {
-                    if (ze.message?.contains("encrypted", ignoreCase = true) == true) {
-                        throw ZipSlideError.EncryptedZip(zip.path)
-                    }
-                    throw ZipSlideError.CorruptZip(zip.path, ze)
+                    zis.closeEntry()
+                    entry = zis.nextEntry
                 }
-            }
+                list
+            } ?: throw ZipSlideError.SafAccessLost(src.uri)
+        } catch (t: Throwable) {
+            throw mapOpenError(zip, t)
         }
     }
 
     suspend fun listImageEntries(zip: ZipItem): List<ZipEntryInfo> = withContext(Dispatchers.IO) {
         val natural = settings.settings.first().naturalSort
-        val entries = listEntries(zip)
-            .filter { !it.isDirectory }
-            .filter { !it.name.substringAfterLast('/').startsWith(".") }
-            .filter { isImageFileName(it.name) }
-
-        if (natural) {
-            entries.sortedWith(compareBy { naturalKey(it.name) })
-        } else {
-            entries.sortedWith(compareBy { it.name.lowercase() })
-        }
+        val entries = listEntries(zip).filter { isVisibleImageEntry(it.name, it.isDirectory) }
+        sortNames(entries, natural) { it.name }
     }
 
-    // --- reads ---
+    private fun <T> sortNames(list: List<T>, natural: Boolean, name: (T) -> String): List<T> =
+        if (natural) {
+            list.map { naturalKey(name(it)) to it }.sortedBy { it.first }.map { it.second }
+        } else {
+            list.sortedBy { name(it).lowercase() }
+        }
+
+    // =========================================================================================
+    // Reads
+    // =========================================================================================
 
     suspend fun readEntry(zip: ZipItem, entryName: String, targetPx: Int): Bitmap? =
         withContext(Dispatchers.IO) {
+            val bytes = readEntryBytes(zip, entryName) ?: return@withContext null
             currentCoroutineContext().ensureActive()
-            val bytes = when (val src = zip.source) {
-                is ZipSource.Direct -> {
-                    ZipFile(src.file).use { zf ->
-                        val entry = zf.getEntry(entryName) ?: return@withContext null
-                        zf.getInputStream(entry).use { it.readBytes() }
-                    }
-                }
-
-                is ZipSource.Saf -> {
-                    val input = app.contentResolver.openInputStream(src.uri) ?: return@withContext null
-                    ZipInputStream(input).use { zis ->
-                        var entry = zis.nextEntry
-                        while (entry != null) {
-                            if (entry.name == entryName) {
-                                return@use zis.readBytes()
-                            }
-                            zis.closeEntry()
-                            entry = zis.nextEntry
-                        }
-                        null
-                    } ?: return@withContext null
-                }
-            }
-            currentCoroutineContext().ensureActive()
-            decodeSampled(bytes, targetPx)
+            ZipIo.decode(bytes, ZipIo.frameScale(targetPx, targetPx), hardware = true)
         }
+
+    private fun readEntryBytes(zip: ZipItem, entryName: String): ByteArray? {
+        val handle = openHandle(zip.source, allowTempCopy = false)
+        if (handle != null) return handle.use { it.readBytes(entryName) }
+        val src = zip.source as? ZipSource.Saf ?: return null
+        return ZipIo.stream({ app.contentResolver.openInputStream(src.uri) }) { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (entry.name == entryName) return@stream zis.readBytes()
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+            null
+        }
+    }
 
     /**
-     * Opens a single ZipFile handle for the duration of a slideshow session so frames are
-     * never reopened per page turn. For SAF URIs, stages a local temp copy once.
+     * Opens the archive once for the whole slideshow. SAF archives use their file descriptor
+     * directly when possible and are only staged to a temp file as a last resort.
      */
     suspend fun openSlideshowSession(zip: ZipItem): SlideshowZipSession = withContext(Dispatchers.IO) {
-        when (val src = zip.source) {
-            is ZipSource.Direct -> {
-                if (!src.file.exists()) throw ZipSlideError.FileNotFound(zip.path)
-                if (!src.file.canRead()) throw ZipSlideError.PermissionDenied(zip.path)
-                val zf = try {
-                    ZipFile(src.file)
-                } catch (ze: ZipException) {
-                    throw ZipSlideError.CorruptZip(zip.path, ze)
-                }
-                SlideshowZipSession(zipFile = zf, tempFileToDelete = null)
-            }
-
-            is ZipSource.Saf -> {
-                val temp = File(safTempDir, "slide_${zip.path.hashCode().toUInt().toString(16)}.zip")
-                val input = app.contentResolver.openInputStream(src.uri)
-                    ?: throw ZipSlideError.SafAccessLost(src.uri)
-                input.use { ins ->
-                    FileOutputStream(temp).use { out -> ins.copyTo(out) }
-                }
-                val zf = try {
-                    ZipFile(temp)
-                } catch (ze: ZipException) {
-                    temp.delete()
-                    throw ZipSlideError.CorruptZip(zip.path, ze)
-                }
-                SlideshowZipSession(zipFile = zf, tempFileToDelete = temp)
-            }
+        checkDirectReadable(zip)
+        val natural = settings.settings.first().naturalSort
+        val handle = try {
+            openHandle(zip.source, allowTempCopy = true)!!
+        } catch (t: Throwable) {
+            throw mapOpenError(zip, t)
         }
+        val images = sortNames(handle.imageNames, natural) { it }
+        SlideshowZipSession(handle, images)
     }
 
     suspend fun readEntryFromSession(
         session: SlideshowZipSession,
         entryName: String,
         targetPx: Int
-    ): Bitmap? = withContext(Dispatchers.IO) {
+    ): Bitmap? = readFrame(session, entryName, targetPx, targetPx)
+
+    /** Decodes one slideshow frame sized for the screen, on a dedicated frame pool. */
+    suspend fun readFrame(
+        session: SlideshowZipSession,
+        entryName: String,
+        screenLong: Int,
+        screenShort: Int
+    ): Bitmap? = withContext(frameDispatcher) {
         currentCoroutineContext().ensureActive()
         val bytes = session.readEntryBytes(entryName) ?: return@withContext null
         currentCoroutineContext().ensureActive()
-        decodeSampled(bytes, targetPx)
+        ZipIo.decode(bytes, ZipIo.frameScale(screenLong, screenShort), hardware = true)
     }
 
-    // --- writes ---
+    // =========================================================================================
+    // Writes
+    // =========================================================================================
 
     suspend fun rename(zip: ZipItem, newName: String): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = newName.trim()
             require(trimmed.isNotEmpty()) { "Filename cannot be empty." }
-            val finalName = if (trimmed.endsWith(".zip", ignoreCase = true)) trimmed else "$trimmed.zip"
+            val originalExt = zip.displayName.substringAfterLast('.', "zip")
+            val finalName = if (isArchiveFileName(trimmed)) trimmed else "$trimmed.$originalExt"
 
             when (val src = zip.source) {
                 is ZipSource.Direct -> {
@@ -567,14 +1091,13 @@ class ZipRepository(
                         throw ZipSlideError.ReadOnly(zip.path)
                     }
 
-                    // Update caches and Room
                     invalidateThumb(zip.path, zip.lastModified, zip.sizeBytes)
                     val oldCache = scanCacheDao.getByPath(zip.path)
                     scanCacheDao.deleteByPath(zip.path)
                     if (oldCache != null) {
                         scanCacheDao.upsert(
                             oldCache.copy(
-                                path = target.canonicalPath,
+                                path = target.absolutePath,
                                 fileName = target.name,
                                 lastModified = target.lastModified(),
                                 sizeBytes = target.length()
@@ -584,7 +1107,7 @@ class ZipRepository(
                     val oldMeta = metaDao.get(zip.path)
                     if (oldMeta != null) {
                         metaDao.delete(zip.path)
-                        metaDao.upsert(oldMeta.copy(path = target.canonicalPath))
+                        metaDao.upsert(oldMeta.copy(path = target.absolutePath))
                     }
                     target
                 }
@@ -644,13 +1167,13 @@ class ZipRepository(
                 when (val src = zip.source) {
                     is ZipSource.Direct -> {
                         if (!src.file.exists()) throw ZipSlideError.FileNotFound(zip.path)
-                        src.file.inputStream().use { it.copyTo(out) }
+                        src.file.inputStream().use { it.copyTo(out, 256 * 1024) }
                     }
 
                     is ZipSource.Saf -> {
                         val ins = app.contentResolver.openInputStream(src.uri)
                             ?: throw ZipSlideError.SafAccessLost(src.uri)
-                        ins.use { it.copyTo(out) }
+                        ins.use { it.copyTo(out, 256 * 1024) }
                     }
                 }
             }
@@ -675,141 +1198,73 @@ class ZipRepository(
             throw ZipSlideError.ReadOnly(destDirUri.toString())
         }
 
-        val folderName = zip.displayName.removeSuffix(".zip").removeSuffix(".ZIP").ifBlank { "extracted" }
+        val folderName = archiveBaseName(zip.displayName).ifBlank { "extracted" }
         val targetFolder = destRoot.findFile(folderName)?.takeIf { it.isDirectory }
             ?: destRoot.createDirectory(folderName)
             ?: throw ZipSlideError.ReadOnly(destDirUri.toString())
 
-        val entries = listEntries(zip).filter { !it.isDirectory }
-        val total = entries.size.coerceAtLeast(1)
-
-        when (val src = zip.source) {
-            is ZipSource.Direct -> {
-                ZipFile(src.file).use { zf ->
-                    entries.forEachIndexed { idx, info ->
-                        currentCoroutineContext().ensureActive()
-                        emit(ExtractProgress(idx, total, info.name))
-                        val safeName = sanitizeEntryPath(info.name) ?: return@forEachIndexed
-                        val outFile = createNestedDocFile(targetFolder, safeName)
-                            ?: throw ZipSlideError.ReadOnly(destDirUri.toString())
-                        val entry = zf.getEntry(info.name) ?: return@forEachIndexed
-                        app.contentResolver.openOutputStream(outFile.uri)?.use { out ->
-                            zf.getInputStream(entry).use { ins -> ins.copyTo(out) }
-                        } ?: throw ZipSlideError.ReadOnly(destDirUri.toString())
-                    }
-                }
+        val handle = openHandle(zip.source, allowTempCopy = true)!!
+        handle.use { h ->
+            val files = h.entries.filter { !it.isDirectory && !it.name.startsWith("__MACOSX/") }
+            val total = files.size.coerceAtLeast(1)
+            files.forEachIndexed { idx, entry ->
+                currentCoroutineContext().ensureActive()
+                emit(ExtractProgress(idx, total, entry.name))
+                val safeName = sanitizeEntryPath(entry.name) ?: return@forEachIndexed
+                val outFile = createNestedDocFile(targetFolder, safeName)
+                    ?: throw ZipSlideError.ReadOnly(destDirUri.toString())
+                app.contentResolver.openOutputStream(outFile.uri)?.use { out ->
+                    h.zip.getInputStream(entry).use { ins -> ins.copyTo(out, 128 * 1024) }
+                } ?: throw ZipSlideError.ReadOnly(destDirUri.toString())
             }
-
-            is ZipSource.Saf -> {
-                val input = app.contentResolver.openInputStream(src.uri)
-                    ?: throw ZipSlideError.SafAccessLost(src.uri)
-                var done = 0
-                ZipInputStream(input).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        currentCoroutineContext().ensureActive()
-                        if (!entry.isDirectory && !entry.name.startsWith("__MACOSX/")) {
-                            emit(ExtractProgress(done, total, entry.name))
-                            val safeName = sanitizeEntryPath(entry.name)
-                            if (safeName != null) {
-                                val outFile = createNestedDocFile(targetFolder, safeName)
-                                    ?: throw ZipSlideError.ReadOnly(destDirUri.toString())
-                                app.contentResolver.openOutputStream(outFile.uri)?.use { out ->
-                                    zis.copyTo(out)
-                                } ?: throw ZipSlideError.ReadOnly(destDirUri.toString())
-                            }
-                            done++
-                        }
-                        zis.closeEntry()
-                        entry = zis.nextEntry
-                    }
-                }
-            }
+            emit(ExtractProgress(files.size, files.size, "Done"))
         }
-        emit(ExtractProgress(entries.size, entries.size, "Done"))
     }.flowOn(Dispatchers.IO)
 
     fun extractToGallery(zip: ZipItem): Flow<ExtractProgress> = flow {
-        val images = listImageEntries(zip)
-        val total = images.size
-        if (total == 0) {
-            emit(ExtractProgress(0, 0, ""))
-            return@flow
-        }
-        val albumName = zip.displayName.removeSuffix(".zip").removeSuffix(".ZIP")
+        val natural = settings.settings.first().naturalSort
+        val albumName = archiveBaseName(zip.displayName)
             .replace(Regex("[^a-zA-Z0-9._ -]"), "_")
             .ifBlank { "ZipSlide" }
 
-        when (val src = zip.source) {
-            is ZipSource.Direct -> {
-                ZipFile(src.file).use { zf ->
-                    images.forEachIndexed { idx, info ->
-                        currentCoroutineContext().ensureActive()
-                        emit(ExtractProgress(idx, total, info.name))
-                        val entry = zf.getEntry(info.name) ?: return@forEachIndexed
-                        val bytes = zf.getInputStream(entry).use { it.readBytes() }
-                        insertImageIntoMediaStore(
-                            displayName = info.name.substringAfterLast('/'),
-                            subFolder = "ZipSlide/$albumName",
-                            bytes = bytes
-                        )
-                    }
-                }
+        val handle = openHandle(zip.source, allowTempCopy = true)!!
+        handle.use { h ->
+            val images = sortNames(h.imageNames, natural) { it }
+            val total = images.size
+            if (total == 0) {
+                emit(ExtractProgress(0, 0, ""))
+                return@use
             }
-
-            is ZipSource.Saf -> {
-                val imageNames = images.map { it.name }.toSet()
-                val input = app.contentResolver.openInputStream(src.uri)
-                    ?: throw ZipSlideError.SafAccessLost(src.uri)
-                var idx = 0
-                ZipInputStream(input).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        currentCoroutineContext().ensureActive()
-                        if (!entry.isDirectory && entry.name in imageNames) {
-                            emit(ExtractProgress(idx, total, entry.name))
-                            val bytes = zis.readBytes()
-                            insertImageIntoMediaStore(
-                                displayName = entry.name.substringAfterLast('/'),
-                                subFolder = "ZipSlide/$albumName",
-                                bytes = bytes
-                            )
-                            idx++
-                        }
-                        zis.closeEntry()
-                        entry = zis.nextEntry
-                    }
-                }
+            images.forEachIndexed { idx, name ->
+                currentCoroutineContext().ensureActive()
+                emit(ExtractProgress(idx, total, name))
+                val bytes = h.readBytes(name) ?: return@forEachIndexed
+                insertImageIntoMediaStore(
+                    displayName = name.substringAfterLast('/'),
+                    subFolder = "ZipSlide/$albumName",
+                    bytes = bytes
+                )
             }
+            emit(ExtractProgress(total, total, "Done"))
         }
-        emit(ExtractProgress(total, total, "Done"))
     }.flowOn(Dispatchers.IO)
 
     suspend fun saveFrameToGallery(zip: ZipItem, entryName: String): Result<Uri> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val bytes = when (val src = zip.source) {
-                    is ZipSource.Direct -> ZipFile(src.file).use { zf ->
-                        val entry = zf.getEntry(entryName)
-                            ?: throw ZipSlideError.FileNotFound(entryName)
-                        zf.getInputStream(entry).use { it.readBytes() }
-                    }
+                val bytes = readEntryBytes(zip, entryName) ?: throw ZipSlideError.FileNotFound(entryName)
+                insertImageIntoMediaStore(
+                    displayName = entryName.substringAfterLast('/'),
+                    subFolder = "ZipSlide",
+                    bytes = bytes
+                ) ?: throw ZipSlideError.OutOfSpace()
+            }
+        }
 
-                    is ZipSource.Saf -> {
-                        val input = app.contentResolver.openInputStream(src.uri)
-                            ?: throw ZipSlideError.SafAccessLost(src.uri)
-                        ZipInputStream(input).use { zis ->
-                            var entry = zis.nextEntry
-                            while (entry != null) {
-                                if (entry.name == entryName) return@use zis.readBytes()
-                                zis.closeEntry()
-                                entry = zis.nextEntry
-                            }
-                            null
-                        } ?: throw ZipSlideError.FileNotFound(entryName)
-                    }
-                }
-
+    suspend fun saveFrameToGallery(session: SlideshowZipSession, entryName: String): Result<Uri> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val bytes = session.readEntryBytes(entryName) ?: throw ZipSlideError.FileNotFound(entryName)
                 insertImageIntoMediaStore(
                     displayName = entryName.substringAfterLast('/'),
                     subFolder = "ZipSlide",
@@ -825,7 +1280,6 @@ class ZipRepository(
                 runCatching {
                     FileProvider.getUriForFile(app, authority, src.file)
                 }.getOrElse {
-                    // Fallback: stage into app cacheDir/share so FileProvider always succeeds
                     val shareDir = File(app.cacheDir, "share").apply { mkdirs() }
                     val copy = File(shareDir, src.file.name)
                     src.file.inputStream().use { ins ->
@@ -839,7 +1293,9 @@ class ZipRepository(
         }
     }
 
-    // --- cache ---
+    // =========================================================================================
+    // Cache
+    // =========================================================================================
 
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         memCache.evictAll()
@@ -856,416 +1312,9 @@ class ZipRepository(
         rescanNow()
     }
 
-    suspend fun warmMissingThumbnails(onProgress: ((Int, Int) -> Unit)? = null) =
-        withContext(Dispatchers.IO) {
-            val px = settings.settings.first().thumbnailPx
-            val cached = observeCached().first()
-                .filter { it.hasCover && it.isVolumeMounted && !it.isCorrupt && !it.isEncrypted }
-            val pending = cached.filter { item ->
-                val hash = thumbHash(item.path, item.lastModified, item.sizeBytes, px)
-                !thumbFile(hash).exists()
-            }
-            val total = pending.size
-            pending.forEachIndexed { idx, item ->
-                currentCoroutineContext().ensureActive()
-                runCatching { thumbnail(item, px) }
-                onProgress?.invoke(idx + 1, total)
-            }
-        }
-
-    // --- internal helpers ---
-
-    private fun buildScanTargets(discovered: List<Volume>, appSettings: AppSettings): List<Volume> {
-        val list = discovered.toMutableList()
-        val knownSafs = list.mapNotNull { it.safUri?.toString() }.toSet()
-        for (rawUri in appSettings.customScanRoots) {
-            if (rawUri in knownSafs) continue
-            val uri = Uri.parse(rawUri)
-            val doc = DocumentFile.fromTreeUri(app, uri)
-            val isReadable = doc?.exists() == true && doc.canRead()
-            val label = doc?.name?.takeIf { it.isNotBlank() } ?: "Custom Folder"
-            list.add(
-                Volume(
-                    id = "saf:${rawUri.hashCode().toUInt().toString(16)}",
-                    label = label,
-                    root = null,
-                    safUri = uri,
-                    isRemovable = false,
-                    isMounted = isReadable,
-                    isReadable = isReadable,
-                    permissionPath = if (isReadable) "SAF" else "None"
-                )
-            )
-        }
-        return list
-    }
-
-    private suspend fun scanSingleVolume(
-        volume: Volume,
-        appSettings: AppSettings,
-        existingByPath: Map<String, ScanCacheEntry>,
-        onBatch: suspend (List<ScanCacheEntry>) -> Unit
-    ): List<ScanCacheEntry> {
-        val allEntries = ArrayList<ScanCacheEntry>()
-        val batch = ArrayList<ScanCacheEntry>(50)
-
-        suspend fun emitEntry(entry: ScanCacheEntry) {
-            allEntries.add(entry)
-            batch.add(entry)
-            if (batch.size >= 50) {
-                onBatch(batch.toList())
-                batch.clear()
-            }
-        }
-
-        val root = volume.root
-        if (root != null && root.canRead()) {
-            walkDirectDirectory(
-                dir = root,
-                depth = 0,
-                maxDepth = if (appSettings.includeSubfolders) 8 else 0,
-                showHidden = appSettings.showHidden
-            ) { file ->
-                currentCoroutineContext().ensureActive()
-                val canonical = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
-                val size = file.length()
-                val mtime = file.lastModified()
-                val cached = existingByPath[canonical]
-                val entry = if (cached != null && cached.sizeBytes == size && cached.lastModified == mtime) {
-                    cached.copy(volumeId = volume.id)
-                } else {
-                    inspectDirectZip(file, canonical, volume.id, size, mtime)
-                }
-                emitEntry(entry)
-            }
-        } else if (volume.safUri != null) {
-            val tree = DocumentFile.fromTreeUri(app, volume.safUri)
-            if (tree != null && tree.canRead()) {
-                walkSafDirectory(
-                    dir = tree,
-                    depth = 0,
-                    maxDepth = if (appSettings.includeSubfolders) 8 else 0,
-                    showHidden = appSettings.showHidden
-                ) { docFile ->
-                    currentCoroutineContext().ensureActive()
-                    val path = docFile.uri.toString()
-                    val size = docFile.length()
-                    val mtime = docFile.lastModified()
-                    val cached = existingByPath[path]
-                    val entry = if (cached != null && cached.sizeBytes == size && cached.lastModified == mtime) {
-                        cached.copy(volumeId = volume.id)
-                    } else {
-                        inspectSafZip(docFile, volume.id, size, mtime)
-                    }
-                    emitEntry(entry)
-                }
-            }
-        }
-
-        if (batch.isNotEmpty()) {
-            onBatch(batch.toList())
-            batch.clear()
-        }
-        return allEntries
-    }
-
-    private suspend fun walkDirectDirectory(
-        dir: File,
-        depth: Int,
-        maxDepth: Int,
-        showHidden: Boolean,
-        onZipFound: suspend (File) -> Unit
-    ) {
-        currentCoroutineContext().ensureActive()
-        val children = dir.listFiles() ?: return
-        for (child in children) {
-            val name = child.name
-            if (child.isDirectory) {
-                if (depth >= maxDepth) continue
-                if (name == "Android" || name == ".thumbnails") continue
-                if (!showHidden && name.startsWith(".")) continue
-                walkDirectDirectory(child, depth + 1, maxDepth, showHidden, onZipFound)
-            } else if (child.isFile && name.endsWith(".zip", ignoreCase = true)) {
-                if (!showHidden && name.startsWith(".")) continue
-                onZipFound(child)
-            }
-        }
-    }
-
-    private suspend fun walkSafDirectory(
-        dir: DocumentFile,
-        depth: Int,
-        maxDepth: Int,
-        showHidden: Boolean,
-        onZipFound: suspend (DocumentFile) -> Unit
-    ) {
-        currentCoroutineContext().ensureActive()
-        val children = runCatching { dir.listFiles() }.getOrNull() ?: return
-        for (child in children) {
-            val name = child.name ?: continue
-            if (child.isDirectory) {
-                if (depth >= maxDepth) continue
-                if (name == "Android" || name == ".thumbnails") continue
-                if (!showHidden && name.startsWith(".")) continue
-                walkSafDirectory(child, depth + 1, maxDepth, showHidden, onZipFound)
-            } else if (child.isFile && name.endsWith(".zip", ignoreCase = true)) {
-                if (!showHidden && name.startsWith(".")) continue
-                onZipFound(child)
-            }
-        }
-    }
-
-    private fun inspectDirectZip(
-        file: File,
-        canonicalPath: String,
-        volumeId: String,
-        sizeBytes: Long,
-        lastModified: Long
-    ): ScanCacheEntry {
-        var imageCount = 0
-        var hasCover = false
-        var isEncrypted = false
-        var isCorrupt = false
-
-        try {
-            ZipFile(file).use { zf ->
-                val all = zf.entries().asSequence()
-                    .filter { !it.isDirectory }
-                    .filter { !it.name.startsWith("__MACOSX/") }
-                    .filter { !it.name.substringAfterLast('/').startsWith(".") }
-                    .toList()
-
-                val images = all.filter { isImageFileName(it.name) }
-                imageCount = images.size
-                hasCover = resolveCoverEntry(zf) != null
-
-                // Probe first image (or first entry) to detect encryption or broken stream
-                val probe = images.firstOrNull() ?: all.firstOrNull()
-                if (probe != null) {
-                    try {
-                        zf.getInputStream(probe).use { it.read() }
-                    } catch (ze: ZipException) {
-                        if (ze.message?.contains("encrypted", ignoreCase = true) == true) {
-                            isEncrypted = true
-                        } else {
-                            isCorrupt = true
-                        }
-                    }
-                }
-            }
-        } catch (ze: ZipException) {
-            if (ze.message?.contains("encrypted", ignoreCase = true) == true) {
-                isEncrypted = true
-            } else {
-                isCorrupt = true
-            }
-        } catch (_: Throwable) {
-            isCorrupt = true
-        }
-
-        return ScanCacheEntry(
-            path = canonicalPath,
-            volumeId = volumeId,
-            fileName = file.name,
-            sizeBytes = sizeBytes,
-            lastModified = lastModified,
-            imageCount = imageCount,
-            hasCover = hasCover,
-            isEncrypted = isEncrypted,
-            isCorrupt = isCorrupt,
-            scannedAt = System.currentTimeMillis()
-        )
-    }
-
-    private fun inspectSafZip(
-        doc: DocumentFile,
-        volumeId: String,
-        sizeBytes: Long,
-        lastModified: Long
-    ): ScanCacheEntry {
-        val fileName = doc.name ?: "archive.zip"
-        var imageCount = 0
-        var hasCover = false
-        var isEncrypted = false
-        var isCorrupt = false
-
-        try {
-            val ins = app.contentResolver.openInputStream(doc.uri)
-            if (ins == null) {
-                isCorrupt = true
-            } else {
-                ZipInputStream(ins).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        if (!entry.isDirectory &&
-                            !entry.name.startsWith("__MACOSX/") &&
-                            !entry.name.substringAfterLast('/').startsWith(".") &&
-                            isImageFileName(entry.name)
-                        ) {
-                            imageCount++
-                            hasCover = true
-                        }
-                        zis.closeEntry()
-                        entry = zis.nextEntry
-                    }
-                }
-            }
-        } catch (ze: ZipException) {
-            if (ze.message?.contains("encrypted", ignoreCase = true) == true) {
-                isEncrypted = true
-            } else {
-                isCorrupt = true
-            }
-        } catch (_: Throwable) {
-            isCorrupt = true
-        }
-
-        return ScanCacheEntry(
-            path = doc.uri.toString(),
-            volumeId = volumeId,
-            fileName = fileName,
-            sizeBytes = sizeBytes,
-            lastModified = lastModified,
-            imageCount = imageCount,
-            hasCover = hasCover,
-            isEncrypted = isEncrypted,
-            isCorrupt = isCorrupt,
-            scannedAt = System.currentTimeMillis()
-        )
-    }
-
-    private fun readCoverBytesFromDirect(file: File): ByteArray? = runCatching {
-        ZipFile(file).use { zf ->
-            val cover = resolveCoverEntry(zf) ?: return@use null
-            zf.getInputStream(cover).use { it.readBytes() }
-        }
-    }.getOrNull()
-
-    private fun readCoverBytesFromSaf(uri: Uri): ByteArray? = runCatching {
-        val input = app.contentResolver.openInputStream(uri) ?: return@runCatching null
-        val candidates = ArrayList<Pair<String, ByteArray>>()
-        ZipInputStream(input).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                val name = entry.name
-                if (!entry.isDirectory &&
-                    !name.startsWith("__MACOSX/") &&
-                    !name.substringAfterLast('/').startsWith(".") &&
-                    isImageFileName(name)
-                ) {
-                    val base = name.substringAfterLast('/')
-                    if (base.equals("1.jpg", ignoreCase = true)) {
-                        return@use zis.readBytes()
-                    }
-                    // Keep up to a reasonable number of candidate metadata/bytes for fallback
-                    if (candidates.size < 24 || base.startsWith("1.")) {
-                        candidates.add(name to zis.readBytes())
-                    }
-                }
-                zis.closeEntry()
-                entry = zis.nextEntry
-            }
-            pickCoverFromMemory(candidates)
-        }
-    }.getOrNull()
-
-    private fun pickCoverFromMemory(candidates: List<Pair<String, ByteArray>>): ByteArray? {
-        if (candidates.isEmpty()) return null
-        fun pick(exactName: String): ByteArray? =
-            candidates
-                .filter { it.first.substringAfterLast('/').equals(exactName, ignoreCase = true) }
-                .minByOrNull { it.first.count { c -> c == '/' } }
-                ?.second
-
-        pick("1.jpg")?.let { return it }
-        pick("1.jpeg")?.let { return it }
-        pick("1.png")?.let { return it }
-        pick("1.webp")?.let { return it }
-        pick("1.gif")?.let { return it }
-
-        candidates.firstOrNull {
-            val base = it.first.substringAfterLast('/')
-            base.startsWith("1.") && base.substringAfterLast('.').lowercase() in IMAGE_EXT
-        }?.let { return it.second }
-
-        return candidates.minWithOrNull(compareBy { naturalKey(it.first) })?.second
-    }
-
-    /**
-     * Exact 1.jpg cover resolution algorithm per spec Section 5.2.
-     */
-    internal fun resolveCoverEntry(zf: ZipFile): ZipEntry? {
-        val candidates = zf.entries().asSequence()
-            .filter { !it.isDirectory }
-            .filter { !it.name.startsWith("__MACOSX/") }
-            .filter { !it.name.substringAfterLast('/').startsWith(".") }
-            .toList()
-
-        fun pick(exactName: String): ZipEntry? =
-            candidates
-                .filter { it.name.substringAfterLast('/').equals(exactName, ignoreCase = true) }
-                .minByOrNull { it.name.count { c -> c == '/' } } // shallowest
-
-        pick("1.jpg")?.let { return it }
-        pick("1.jpeg")?.let { return it }
-        pick("1.png")?.let { return it }
-        pick("1.webp")?.let { return it }
-        pick("1.gif")?.let { return it }
-
-        // fallback: any image starting with "1."
-        candidates.firstOrNull {
-            val base = it.name.substringAfterLast('/')
-            base.startsWith("1.") && base.substringAfterLast('.').lowercase() in IMAGE_EXT
-        }?.let { return it }
-
-        // final fallback: natural-sorted first image
-        return candidates
-            .filter { it.name.substringAfterLast('.').lowercase() in IMAGE_EXT }
-            .minWithOrNull(compareBy { naturalKey(it.name) })
-    }
-
-    internal fun decodeSampled(bytes: ByteArray, targetPx: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sample = 1
-        while (bounds.outWidth / sample > targetPx || bounds.outHeight / sample > targetPx) {
-            sample *= 2
-        }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-    }
-
-    private fun thumbHash(path: String, lastModified: Long, sizeBytes: Long, px: Int): String =
-        "${path}|$lastModified|$sizeBytes|$px".hashCode().toUInt().toString(16)
-
-    private fun thumbFile(hash: String): File = File(thumbDir, "$hash.jpg")
-
-    private suspend fun invalidateThumb(path: String, lastModified: Long, sizeBytes: Long) {
-        val activePx = runCatching { settings.settings.first().thumbnailPx }.getOrDefault(512)
-        val commonSizes = setOf(192, 256, 384, 512, 768, 1024, activePx)
-        for (px in commonSizes) {
-            val hash = thumbHash(path, lastModified, sizeBytes, px)
-            memCache.remove(hash)
-            thumbFile(hash).delete()
-        }
-    }
-
-    private fun sweepThumbnailCache(entries: List<ScanCacheEntry>, currentPx: Int) {
-        val validNames = HashSet<String>(entries.size * 2)
-        val pxSet = setOf(currentPx, 192, 256, 384, 512, 768, 1024)
-        for (entry in entries) {
-            for (px in pxSet) {
-                val hash = thumbHash(entry.path, entry.lastModified, entry.sizeBytes, px)
-                validNames.add("$hash.jpg")
-            }
-        }
-        thumbDir.listFiles()?.forEach { file ->
-            if (file.name !in validNames) {
-                file.delete()
-            }
-        }
-    }
+    // =========================================================================================
+    // Helpers
+    // =========================================================================================
 
     private fun sanitizeEntryPath(name: String): String? {
         val parts = name.replace('\\', '/').split('/')
@@ -1295,6 +1344,8 @@ class ZipRepository(
         "webp" -> "image/webp"
         "gif" -> "image/gif"
         "bmp" -> "image/bmp"
+        "heic", "heif" -> "image/heif"
+        "avif" -> "image/avif"
         "txt" -> "text/plain"
         "json" -> "application/json"
         else -> "application/octet-stream"
@@ -1340,30 +1391,35 @@ class ZipRepository(
             throw t
         }
     }
+
+    companion object {
+        private const val TAG = "ZipRepository"
+        private const val MAX_DEPTH = 24
+    }
 }
 
-class SlideshowZipSession(
-    private val zipFile: ZipFile,
-    private val tempFileToDelete: File?
+class SlideshowZipSession internal constructor(
+    private val handle: ZipHandle,
+    /** Image entry names, already sorted per the user's sort setting. */
+    val imageNames: List<String>,
 ) : Closeable {
     private val lock = Any()
+
     @Volatile
     private var closed = false
 
     fun readEntryBytes(entryName: String): ByteArray? {
-        return synchronized(lock) {
-            if (closed) return@synchronized null
-            val entry = zipFile.getEntry(entryName) ?: return@synchronized null
-            zipFile.getInputStream(entry).use { it.readBytes() }
+        synchronized(lock) {
+            if (closed) return null
+            return handle.readBytes(entryName)
         }
     }
 
     override fun close() {
         synchronized(lock) {
-            if (closed) return@synchronized
+            if (closed) return
             closed = true
-            runCatching { zipFile.close() }
-            tempFileToDelete?.delete()
+            handle.close()
         }
     }
 }

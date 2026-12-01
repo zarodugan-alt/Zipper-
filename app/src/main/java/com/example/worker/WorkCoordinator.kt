@@ -16,10 +16,17 @@ sealed interface TransferStatus {
     data object Cancelled : TransferStatus
 }
 
-class WorkCoordinator(private val app: Application) {
+class WorkCoordinator(
+    private val app: Application,
+    private val requestScan: (force: Boolean) -> Unit,
+) {
 
+    /**
+     * Starts a library scan right away in the app process. (Scans used to go through
+     * WorkManager, which can defer expedited work and left the library empty after a grant.)
+     */
     fun enqueueScan(replace: Boolean = false) {
-        runCatching { WorkScheduler.enqueueScan(app, replace) }
+        runCatching { requestScan(replace) }
     }
 
     fun startTransfer(

@@ -95,6 +95,12 @@ class ExtractWorker(
         }
     }
 
+    /** Required for expedited work on Android 11 and below, otherwise WorkManager throws. */
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        ensureChannel()
+        return createForegroundInfo(title = "Preparing…", progress = 0, max = 100, indeterminate = true)
+    }
+
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

@@ -1,27 +1,42 @@
 package com.example.data.volume
 
+import android.Manifest
 import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.storage.StorageManager
+import android.os.storage.StorageVolume
 import android.provider.DocumentsContract
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import com.example.data.model.Volume
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.launch
 import java.io.File
 
+/**
+ * Discovers storage volumes (internal, SD cards, USB OTG drives and SAF folder grants).
+ *
+ * Discovery touches the filesystem and the content resolver, so it never runs on the main
+ * thread: the constructor only registers a receiver and schedules discovery on IO.
+ */
 class VolumeRepository(private val app: Application) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val mountEvents = MutableSharedFlow<Unit>(
         replay = 0,
@@ -29,12 +44,15 @@ class VolumeRepository(private val app: Application) {
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
-    private val volumesFlow = MutableStateFlow<List<Volume>>(emptyList())
+    /** null until the first discovery has completed. */
+    private val volumesFlow = MutableStateFlow<List<Volume>?>(null)
 
     private val mediaReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            refreshVolumes()
-            mountEvents.tryEmit(Unit)
+            scope.launch {
+                volumesFlow.value = discoverVolumes()
+                mountEvents.tryEmit(Unit)
+            }
         }
     }
 
@@ -43,6 +61,7 @@ class VolumeRepository(private val app: Application) {
             addAction(Intent.ACTION_MEDIA_MOUNTED)
             addAction(Intent.ACTION_MEDIA_UNMOUNTED)
             addAction(Intent.ACTION_MEDIA_EJECT)
+            addAction(Intent.ACTION_MEDIA_REMOVED)
             addDataScheme("file")
         }
         ContextCompat.registerReceiver(
@@ -51,27 +70,29 @@ class VolumeRepository(private val app: Application) {
             filter,
             ContextCompat.RECEIVER_EXPORTED
         )
-        refreshVolumes()
+        scope.launch { volumesFlow.value = discoverVolumes() }
     }
 
-    fun observeVolumes(): Flow<List<Volume>> = volumesFlow.asStateFlow()
+    fun observeVolumes(): Flow<List<Volume>> = volumesFlow.filterNotNull()
 
+    /** Synchronously re-discovers volumes. Call from a background thread. */
     fun currentVolumes(): List<Volume> {
         val fresh = discoverVolumes()
         volumesFlow.value = fresh
         return fresh
     }
 
+    /** Fire-and-forget refresh; safe to call from the main thread. */
     fun refreshVolumes() {
-        volumesFlow.value = discoverVolumes()
+        scope.launch { volumesFlow.value = discoverVolumes() }
     }
 
     fun hasAllFilesAccess(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
-            val primary = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
-            primary != null && primary.canRead()
+            ContextCompat.checkSelfPermission(app, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
         }
     }
 
@@ -91,13 +112,11 @@ class VolumeRepository(private val app: Application) {
     }
 
     fun volumeFor(path: String): Volume? {
-        val canonical = runCatching { File(path).canonicalPath }.getOrElse { path }
-        return volumesFlow.value
+        val list = volumesFlow.value ?: currentVolumes()
+        return list
             .filter { vol ->
-                val rootPath = vol.root?.let { f ->
-                    runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
-                }
-                (rootPath != null && (canonical == rootPath || canonical.startsWith("$rootPath/"))) ||
+                val rootPath = vol.root?.absolutePath
+                (rootPath != null && (path == rootPath || path.startsWith("$rootPath/"))) ||
                     (vol.safUri != null && path.startsWith(vol.safUri.toString()))
             }
             .maxByOrNull { it.root?.absolutePath?.length ?: it.safUri?.toString()?.length ?: 0 }
@@ -105,63 +124,94 @@ class VolumeRepository(private val app: Application) {
 
     fun onMountChanged(): Flow<Unit> = mountEvents.asSharedFlow()
 
+    private data class RawRoot(
+        val root: File,
+        val storageVolume: StorageVolume?,
+        val isPrimary: Boolean,
+    )
+
     private fun discoverVolumes(): List<Volume> {
-        val seenCanonical = LinkedHashSet<String>()
-        val result = ArrayList<Volume>()
         val storageManager = app.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+        val persistedSafUris = runCatching {
+            app.contentResolver.persistedUriPermissions
+                .filter { it.isReadPermission }
+                .map { it.uri }
+        }.getOrDefault(emptyList())
 
-        val persistedSafUris = app.contentResolver.persistedUriPermissions
-            .filter { it.isReadPermission }
-            .map { it.uri }
-
-        // 1. Primary internal storage
-        val primaryRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
-        val primaryCanonical = primaryRoot?.let { safeCanonical(it) }
-        if (primaryRoot != null && primaryCanonical != null) {
-            seenCanonical.add(primaryCanonical)
-            val mounted = Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED ||
-                Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED_READ_ONLY
-            val matchingSaf = findMatchingSafUri(persistedSafUris, isPrimary = true, uuid = null)
-            val canReadDirect = primaryRoot.exists() && primaryRoot.canRead()
-            result.add(
-                Volume(
-                    id = "primary",
-                    label = "Internal storage",
-                    root = primaryRoot,
-                    safUri = matchingSaf,
-                    isRemovable = false,
-                    isMounted = mounted,
-                    isReadable = canReadDirect || matchingSaf != null,
-                    permissionPath = when {
-                        canReadDirect -> "Direct"
-                        matchingSaf != null -> "SAF"
-                        else -> "None"
-                    }
-                )
-            )
+        // ---- 1. Collect candidate roots from every API we have ----
+        val roots = LinkedHashMap<String, RawRoot>()
+        fun addRoot(file: File?, sv: StorageVolume?, primary: Boolean) {
+            if (file == null) return
+            val key = file.absolutePath.trimEnd('/')
+            if (key.isEmpty() || roots.containsKey(key)) return
+            roots[key] = RawRoot(File(key), sv, primary)
         }
 
-        // 2. Discover external storage roots via getExternalFilesDirs(null) climbing 4 parents
-        val externalAppDirs = runCatching { app.getExternalFilesDirs(null) }.getOrNull().orEmpty()
+        val primaryRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+        addRoot(primaryRoot, storageManager?.let { sm -> primaryRoot?.let { runCatching { sm.getStorageVolume(it) }.getOrNull() } }, true)
+
+        // API 30+: StorageVolume exposes its directory directly — the most reliable source.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && storageManager != null) {
+            runCatching { storageManager.storageVolumes }.getOrNull().orEmpty().forEach { sv ->
+                addRoot(sv.directory, sv, sv.isPrimary)
+            }
+        }
+
+        // All APIs: climb from app-specific external dirs (…/Android/data/<pkg>/files -> root).
+        runCatching { app.getExternalFilesDirs(null) }.getOrNull().orEmpty().forEach { appDir ->
+            if (appDir == null) return@forEach
+            val root = climbParents(appDir, 4) ?: return@forEach
+            val sv = storageManager?.let { runCatching { it.getStorageVolume(root) }.getOrNull() }
+            addRoot(root, sv, sv?.isPrimary == true)
+        }
+
+        // ---- 2. Turn roots into Volumes ----
+        // Without all-files access a root may report canRead() yet list only media files,
+        // so direct walking is only trusted when the permission is actually held.
+        val hasAll = hasAllFilesAccess()
+        val result = ArrayList<Volume>()
         var sdCount = 0
-        for (appDir in externalAppDirs) {
-            if (appDir == null) continue
-            val root = climbParents(appDir, 4) ?: continue
-            val canonical = safeCanonical(root) ?: continue
-            if (!seenCanonical.add(canonical)) continue
-
-            val storageVol = storageManager?.getStorageVolume(root)
-            val state = runCatching { Environment.getExternalStorageState(root) }
-                .getOrElse { Environment.MEDIA_MOUNTED }
+        for ((_, raw) in roots) {
+            val root = raw.root
+            val sv = raw.storageVolume
+            val isPrimary = raw.isPrimary || (primaryRoot != null && root.absolutePath == primaryRoot.absolutePath)
+            val state = if (sv != null) {
+                sv.state
+            } else {
+                runCatching { Environment.getExternalStorageState(root) }.getOrElse { Environment.MEDIA_UNKNOWN }
+            }
             val isMounted = state == Environment.MEDIA_MOUNTED ||
-                state == Environment.MEDIA_MOUNTED_READ_ONLY
+                state == Environment.MEDIA_MOUNTED_READ_ONLY ||
+                (state == Environment.MEDIA_UNKNOWN && root.exists())
+            val canReadDirect = hasAll && root.exists() && root.canRead()
 
-            val desc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                runCatching { storageVol?.getDescription(app) }.getOrNull()
-            } else null
-            val uuid = storageVol?.uuid ?: root.name
-            val isUsb = canonical.contains("usb", ignoreCase = true) ||
-                (desc?.contains("usb", ignoreCase = true) == true)
+            if (isPrimary) {
+                val matchingSaf = findMatchingSafUri(persistedSafUris, isPrimary = true, uuid = null)
+                result.add(
+                    0,
+                    Volume(
+                        id = "primary",
+                        label = "Internal storage",
+                        root = root,
+                        safUri = matchingSaf,
+                        isRemovable = false,
+                        isMounted = isMounted,
+                        isReadable = canReadDirect || matchingSaf != null,
+                        permissionPath = when {
+                            canReadDirect -> "Direct"
+                            matchingSaf != null -> "SAF"
+                            else -> "None"
+                        }
+                    )
+                )
+                continue
+            }
+
+            val desc = runCatching { sv?.getDescription(app) }.getOrNull()
+            val uuid = sv?.uuid ?: root.name
+            val isUsb = root.absolutePath.contains("usb", ignoreCase = true) ||
+                (desc?.contains("usb", ignoreCase = true) == true) ||
+                (desc?.contains("otg", ignoreCase = true) == true)
 
             val id = when {
                 isUsb -> "usb:$uuid"
@@ -176,19 +226,18 @@ class VolumeRepository(private val app: Application) {
             }
             val label = when {
                 !desc.isNullOrBlank() -> desc
-                isUsb -> "USB ($uuid)"
+                isUsb -> "USB drive"
                 else -> "SD card"
             }
 
             val matchingSaf = findMatchingSafUri(persistedSafUris, isPrimary = false, uuid = uuid)
-            val canReadDirect = root.exists() && root.canRead()
             result.add(
                 Volume(
                     id = id,
                     label = label,
                     root = root,
                     safUri = matchingSaf,
-                    isRemovable = storageVol?.isRemovable ?: true,
+                    isRemovable = sv?.isRemovable ?: true,
                     isMounted = isMounted,
                     isReadable = canReadDirect || matchingSaf != null,
                     permissionPath = when {
@@ -200,14 +249,14 @@ class VolumeRepository(private val app: Application) {
             )
         }
 
-        // 3. Add any standalone persisted SAF tree URIs not mapped to above volumes
+        // ---- 3. Standalone persisted SAF trees not mapped to a volume above ----
         val mappedSafs = result.mapNotNull { it.safUri?.toString() }.toSet()
         for (safUri in persistedSafUris) {
             if (safUri.toString() in mappedSafs) continue
-            val doc = DocumentFile.fromTreeUri(app, safUri)
-            val label = doc?.name?.takeIf { it.isNotBlank() } ?: "Custom Folder"
+            val doc = runCatching { DocumentFile.fromTreeUri(app, safUri) }.getOrNull()
+            val label = runCatching { doc?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Custom folder"
             val id = "saf:${safUri.toString().hashCode().toUInt().toString(16)}"
-            val canRead = doc?.exists() == true && doc.canRead()
+            val canRead = runCatching { doc?.canRead() == true }.getOrDefault(false)
             result.add(
                 Volume(
                     id = id,
@@ -232,10 +281,11 @@ class VolumeRepository(private val app: Application) {
     ): Uri? {
         for (uri in uris) {
             val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: continue
-            if (isPrimary && docId.startsWith("primary:", ignoreCase = true)) {
+            // Only whole-volume grants ("primary:" / "XXXX-XXXX:") map onto a volume.
+            if (isPrimary && docId.equals("primary:", ignoreCase = true)) {
                 return uri
             }
-            if (!isPrimary && !uuid.isNullOrBlank() && docId.startsWith("$uuid:", ignoreCase = true)) {
+            if (!isPrimary && !uuid.isNullOrBlank() && docId.equals("$uuid:", ignoreCase = true)) {
                 return uri
             }
         }
@@ -249,7 +299,4 @@ class VolumeRepository(private val app: Application) {
         }
         return curr
     }
-
-    private fun safeCanonical(file: File): String? =
-        runCatching { file.canonicalPath }.getOrNull() ?: file.absolutePath
 }

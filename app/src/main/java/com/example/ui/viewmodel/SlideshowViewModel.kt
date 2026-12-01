@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.SavedStateHandle
@@ -27,7 +28,6 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 import kotlin.random.Random
 
 data class SlideshowState(
@@ -43,6 +43,10 @@ data class SlideshowState(
     val settings: AppSettings = AppSettings(),
     val loading: Boolean = true,
     val error: String? = null,
+    /** Cached cover thumbnail, shown instantly while the first full frame decodes. */
+    val placeholder: Bitmap? = null,
+    /** Entries that could not be decoded (shown as a broken-image tile instead of a spinner). */
+    val failedEntries: Set<String> = emptySet(),
 )
 
 sealed interface SlideshowEvent {
@@ -88,7 +92,19 @@ class SlideshowViewModel(
     val effects = _effects.receiveAsFlow()
 
     private var zipSession: SlideshowZipSession? = null
-    private val decodeJobs = mutableMapOf<Int, Job>()
+    private val decodeJobs = mutableMapOf<String, Job>()
+
+    /** Access-ordered LRU of decoded frames keyed by entry name. Touched only on Main. */
+    private val frameCache = LinkedHashMap<String, Bitmap>(16, 0.75f, true)
+
+    private val screenLong: Int
+    private val screenShort: Int
+
+    init {
+        val dm = Resources.getSystem().displayMetrics
+        screenLong = maxOf(dm.widthPixels, dm.heightPixels).coerceIn(1080, 3200)
+        screenShort = minOf(dm.widthPixels, dm.heightPixels).coerceIn(720, 2000)
+    }
     private var chromeHideJob: Job? = null
     private var persistedOnExit = false
 
@@ -115,13 +131,17 @@ class SlideshowViewModel(
             try {
                 val appSettings = settings.settings.first()
                 val zip = zips.getZipItem(zipPath) ?: throw ZipSlideError.FileNotFound(zipPath)
-                val imageEntries = zips.listImageEntries(zip).map { it.name }
+                // Paint the cover immediately if it's already in memory.
+                _state.update { it.copy(zip = zip, placeholder = zips.peekThumbnail(zip, appSettings.thumbnailPx)) }
+
+                // One open serves both the entry listing and every frame read.
+                zipSession?.close()
+                val session = zips.openSlideshowSession(zip)
+                zipSession = session
+                val imageEntries = session.imageNames
                 if (imageEntries.isEmpty()) {
                     throw ZipSlideError.FileNotFound("No images inside ${zip.displayName}")
                 }
-
-                zipSession?.close()
-                zipSession = zips.openSlideshowSession(zip)
 
                 val order = computeOrder(imageEntries, appSettings.slideShuffle)
                 val restoredIndex = savedStateHandle.get<Int>(KEY_CURRENT_FRAME)
@@ -133,6 +153,7 @@ class SlideshowViewModel(
                 }
                 savedStateHandle[KEY_CURRENT_FRAME] = startIdx
 
+                // Kick off the first decode before the UI recomposes with the pager.
                 _state.update {
                     it.copy(
                         zip = zip,
@@ -145,7 +166,6 @@ class SlideshowViewModel(
                         error = null
                     )
                 }
-
                 preloadWindow(startIdx, order)
                 scheduleChromeAutoHide()
             } catch (t: Throwable) {
@@ -162,12 +182,7 @@ class SlideshowViewModel(
                 if (curr.order.isEmpty()) return
                 val clamped = event.index.coerceIn(curr.order.indices)
                 savedStateHandle[KEY_CURRENT_FRAME] = clamped
-                _state.update {
-                    it.copy(
-                        currentIndex = clamped,
-                        currentBitmap = it.frameBitmaps[clamped]
-                    )
-                }
+                _state.update { it.copy(currentIndex = clamped) }
                 preloadWindow(clamped, curr.order)
             }
 
@@ -195,16 +210,7 @@ class SlideshowViewModel(
                     val newOrder = computeOrder(curr.entries, nextShuffle)
                     val newIdx = currentEntry?.let { newOrder.indexOf(it).takeIf { i -> i >= 0 } } ?: 0
                     savedStateHandle[KEY_CURRENT_FRAME] = newIdx
-                    decodeJobs.values.forEach { it.cancel() }
-                    decodeJobs.clear()
-                    _state.update {
-                        it.copy(
-                            order = newOrder,
-                            currentIndex = newIdx,
-                            frameBitmaps = emptyMap(),
-                            currentBitmap = null
-                        )
-                    }
+                    _state.update { it.copy(order = newOrder, currentIndex = newIdx) }
                     preloadWindow(newIdx, newOrder)
                 }
             }
@@ -231,8 +237,9 @@ class SlideshowViewModel(
                 val curr = _state.value
                 val zip = curr.zip ?: return
                 val entryName = curr.order.getOrNull(curr.currentIndex) ?: return
+                val session = zipSession
                 viewModelScope.launch {
-                    zips.saveFrameToGallery(zip, entryName)
+                    (if (session != null) zips.saveFrameToGallery(session, entryName) else zips.saveFrameToGallery(zip, entryName))
                         .onSuccess {
                             _effects.send(SlideshowEffect.ShowToast("Saved to Pictures/ZipSlide"))
                         }
@@ -261,51 +268,84 @@ class SlideshowViewModel(
     private fun computeOrder(entries: List<String>, shuffle: Boolean): List<String> =
         if (shuffle) entries.shuffled(Random(sessionSeed)) else entries
 
+    /**
+     * Keeps the current frame plus a forward-biased window decoded. Frames are cached by entry
+     * name, so shuffling or jumping back never re-decodes something still in memory.
+     */
     private fun preloadWindow(center: Int, order: List<String>) {
         if (order.isEmpty()) return
         val session = zipSession ?: return
 
-        // Cancel decodes more than 1 away
-        val toCancel = decodeJobs.keys.filter { abs(it - center) > 1 }
-        for (idx in toCancel) {
-            decodeJobs.remove(idx)?.cancel()
-        }
-
-        // Evict bitmaps outside [center - 1, center + 1] (no explicit recycle on API 26+)
-        _state.update { curr ->
-            val kept = curr.frameBitmaps.filterKeys { abs(it - center) <= 1 }
-            curr.copy(frameBitmaps = kept, currentBitmap = kept[center])
-        }
-
-        val indicesToLoad = listOf(center, center + 1, center - 1)
-            .filter { it in order.indices }
-
-        for (idx in indicesToLoad) {
-            if (_state.value.frameBitmaps.containsKey(idx) || decodeJobs[idx]?.isActive == true) continue
-            decodeJobs[idx] = viewModelScope.launch {
-                if (idx == center) {
-                    _state.update { it.copy(preloading = true) }
-                }
-                val bmp = runCatching {
-                    zips.readEntryFromSession(session, order[idx], TARGET_FRAME_PX)
-                }.getOrNull()
-                if (bmp != null) {
-                    _state.update { curr ->
-                        if (abs(curr.currentIndex - idx) <= 1) {
-                            val nextMap = curr.frameBitmaps.toMutableMap().apply { put(idx, bmp) }
-                            curr.copy(
-                                frameBitmaps = nextMap,
-                                currentBitmap = if (curr.currentIndex == idx) bmp else curr.currentBitmap,
-                                preloading = if (idx == curr.currentIndex) false else curr.preloading
-                            )
-                        } else {
-                            curr
-                        }
-                    }
-                } else if (idx == center) {
-                    _state.update { it.copy(preloading = false) }
-                }
+        val wantedIdx = buildList {
+            add(center)
+            add(center + 1)
+            add(center - 1)
+            add(center + 2)
+            if (_state.value.playing) add(center + 3)
+        }.mapNotNull { i ->
+            when {
+                i in order.indices -> i
+                _state.value.settings.slideLoop && order.size > 2 -> ((i % order.size) + order.size) % order.size
+                else -> null
             }
+        }.distinct()
+        val wantedNames = wantedIdx.map { order[it] }.toSet()
+
+        // Cancel decodes that scrolled out of the window.
+        decodeJobs.keys.filter { it !in wantedNames }.forEach { decodeJobs.remove(it)?.cancel() }
+
+        // Trim the cache: keep the window plus a couple of recently viewed frames.
+        val iter = frameCache.entries.iterator()
+        var excess = frameCache.size - (wantedNames.size + EXTRA_CACHED_FRAMES)
+        while (iter.hasNext() && excess > 0) {
+            val e = iter.next()
+            if (e.key !in wantedNames) {
+                iter.remove()
+                excess--
+            }
+        }
+
+        publishFrames()
+
+        for (idx in wantedIdx) {
+            val name = order[idx]
+            if (frameCache.containsKey(name) || decodeJobs[name]?.isActive == true) continue
+            if (name in _state.value.failedEntries) continue
+            decodeJobs[name] = viewModelScope.launch {
+                val bmp = runCatching {
+                    zips.readFrame(session, name, screenLong, screenShort)
+                }.getOrNull()
+                decodeJobs.remove(name)
+                if (bmp != null) {
+                    frameCache[name] = bmp
+                } else {
+                    _state.update { it.copy(failedEntries = it.failedEntries + name) }
+                }
+                publishFrames()
+            }
+        }
+    }
+
+    /** Projects the name-keyed cache onto pager indices around the current page. */
+    private fun publishFrames() {
+        _state.update { curr ->
+            val order = curr.order
+            val center = curr.currentIndex
+            val map = HashMap<Int, Bitmap>()
+            for (i in (center - 3)..(center + 4)) {
+                if (i in order.indices) frameCache[order[i]]?.let { map[i] = it }
+            }
+            // Wrap-around neighbours for looping slideshows.
+            if (order.size > 2) {
+                frameCache[order[0]]?.let { map[0] = it }
+                frameCache[order[order.lastIndex]]?.let { map[order.lastIndex] = it }
+            }
+            val current = map[center]
+            curr.copy(
+                frameBitmaps = map,
+                currentBitmap = current,
+                preloading = current == null && order.getOrNull(center) !in curr.failedEntries
+            )
         }
     }
 
@@ -345,12 +385,13 @@ class SlideshowViewModel(
         super.onCleared()
         persistProgress(incrementWatch = true)
         decodeJobs.values.forEach { it.cancel() }
+        frameCache.clear()
         zipSession?.close()
         zipSession = null
     }
 
     companion object {
-        private const val TARGET_FRAME_PX = 1600
+        private const val EXTRA_CACHED_FRAMES = 2
         private const val KEY_SHUFFLE_SEED = "slideshow_shuffle_seed"
         private const val KEY_CURRENT_FRAME = "slideshow_current_frame"
     }

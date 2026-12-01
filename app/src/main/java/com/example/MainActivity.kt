@@ -29,10 +29,14 @@ class MainActivity : ComponentActivity() {
             val settings by container.settings.settings
                 .collectAsStateWithLifecycle(initialValue = AppSettings())
 
-            val startRoute by produceState<String?>(initialValue = null) {
+            // All-files access is a cheap synchronous check, so the common case renders the
+            // library on the very first frame; only SAF-only users wait for DataStore.
+            val startRoute by produceState(
+                initialValue = if (container.volumes.hasAllFilesAccess()) Route.Browser.path else null
+            ) {
+                if (value != null) return@produceState
                 val initialSettings = container.settings.settings.first()
-                val authorized = container.volumes.hasAllFilesAccess() ||
-                    initialSettings.customScanRoots.isNotEmpty()
+                val authorized = initialSettings.customScanRoots.isNotEmpty()
                 value = if (authorized) Route.Browser.path else Route.Onboarding.path
             }
 
