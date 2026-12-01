@@ -437,10 +437,14 @@ class ZipRepository(
         val directVolumes = targets.filter { it.root != null && it.permissionPath == "Direct" }
         if (directVolumes.isEmpty()) return emptyList()
 
-        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        // Query each external volume explicitly (internal + every SD card / USB drive), plus the
+        // aggregate view, so OEMs whose "external" view omits removable media are still covered.
+        val collections = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val names = runCatching { MediaStore.getExternalVolumeNames(app) }.getOrDefault(emptySet())
+            (names.map { MediaStore.Files.getContentUri(it) } +
+                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)).distinct()
         } else {
-            MediaStore.Files.getContentUri("external")
+            listOf(MediaStore.Files.getContentUri("external"))
         }
         @Suppress("DEPRECATION")
         val dataCol = MediaStore.Files.FileColumns.DATA
@@ -449,10 +453,13 @@ class ZipRepository(
         val maxDepth = if (appSettings.includeSubfolders) MAX_DEPTH else 0
 
         val out = ArrayList<Candidate>()
+        val seenPaths = HashSet<String>()
+        for (collection in collections) runCatching {
         app.contentResolver.query(collection, arrayOf(dataCol), selection, args, null)?.use { c ->
             val idx = c.getColumnIndexOrThrow(dataCol)
             while (c.moveToNext()) {
                 val path = c.getString(idx) ?: continue
+                if (!seenPaths.add(path)) continue
                 if (!isArchiveFileName(path)) continue
                 val vol = directVolumes
                     .filter { path.startsWith(it.root!!.absolutePath + "/") }
@@ -467,6 +474,7 @@ class ZipRepository(
                 out.add(directCandidate(file, vol.id))
             }
         }
+        }.onFailure { Log.w(TAG, "MediaStore query failed for $collection", it) }
         return out
     }
 

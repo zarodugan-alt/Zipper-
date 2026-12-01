@@ -140,10 +140,15 @@ class VolumeRepository(private val app: Application) {
 
         // ---- 1. Collect candidate roots from every API we have ----
         val roots = LinkedHashMap<String, RawRoot>()
+        // Deduplicate on the canonical path so symlinked aliases of one card
+        // (e.g. /storage/sdcard1 -> /storage/1234-ABCD) don't list every archive twice.
+        val canonicalSeen = HashSet<String>()
         fun addRoot(file: File?, sv: StorageVolume?, primary: Boolean) {
             if (file == null) return
             val key = file.absolutePath.trimEnd('/')
             if (key.isEmpty() || roots.containsKey(key)) return
+            val canonical = runCatching { File(key).canonicalPath }.getOrDefault(key)
+            if (!canonicalSeen.add(canonical)) return
             roots[key] = RawRoot(File(key), sv, primary)
         }
 
@@ -157,6 +162,17 @@ class VolumeRepository(private val app: Application) {
             }
         }
 
+        // All APIs: every StorageVolume (SD cards, USB OTG). Before API 30 there is no public
+        // directory getter, so fall back to the hidden getPath() and finally /storage/<UUID>.
+        if (storageManager != null) {
+            runCatching { storageManager.storageVolumes }.getOrNull().orEmpty().forEach { sv ->
+                if (sv.isPrimary) return@forEach
+                val dir = storageVolumeDirectory(sv)
+                    ?: sv.uuid?.let { File("/storage/$it") }?.takeIf { it.exists() }
+                addRoot(dir, sv, false)
+            }
+        }
+
         // All APIs: climb from app-specific external dirs (…/Android/data/<pkg>/files -> root).
         runCatching { app.getExternalFilesDirs(null) }.getOrNull().orEmpty().forEach { appDir ->
             if (appDir == null) return@forEach
@@ -164,6 +180,17 @@ class VolumeRepository(private val app: Application) {
             val sv = storageManager?.let { runCatching { it.getStorageVolume(root) }.getOrNull() }
             addRoot(root, sv, sv?.isPrimary == true)
         }
+
+        // Last resort: list /storage directly. Some OEM builds (and SD cards mounted after
+        // boot) are missing from the APIs above but are plainly visible here.
+        runCatching { File("/storage").listFiles() }.getOrNull().orEmpty()
+            .filter { it.isDirectory && it.name !in IGNORED_STORAGE_DIRS && it.canRead() }
+            .sortedBy { it.name }
+            .forEach { dir ->
+                val sv = storageManager?.let { runCatching { it.getStorageVolume(dir) }.getOrNull() }
+                if (sv?.isPrimary == true) return@forEach
+                addRoot(dir, sv, false)
+            }
 
         // ---- 2. Turn roots into Volumes ----
         // Without all-files access a root may report canRead() yet list only media files,
@@ -292,11 +319,24 @@ class VolumeRepository(private val app: Application) {
         return null
     }
 
+    private fun storageVolumeDirectory(sv: StorageVolume): File? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return sv.directory
+        return runCatching {
+            val path = sv.javaClass.getMethod("getPath").invoke(sv) as? String
+            path?.let { File(it) }?.takeIf { it.exists() }
+        }.getOrNull()
+    }
+
     private fun climbParents(file: File, levels: Int): File? {
         var curr: File? = file
         repeat(levels) {
             curr = curr?.parentFile ?: return null
         }
         return curr
+    }
+
+    private companion object {
+        /** /storage entries that are never a separate removable volume. */
+        val IGNORED_STORAGE_DIRS = setOf("emulated", "self", "enc_emulated", "knox-emulated", "container")
     }
 }

@@ -225,25 +225,9 @@ fun SettingsScreen(
                         onCheckedChange = { viewModel.onEvent(SettingsEvent.SetNaturalSort(it)) }
                     )
 
-                    Text("Default volume filter", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(DesignTokens.Spacing.xs)
-                    ) {
-                        VolumeFilter.entries.forEach { vf ->
-                            FilterChip(
-                                selected = s.volumeFilter == vf,
-                                onClick = { viewModel.onEvent(SettingsEvent.SetVolumeFilter(vf)) },
-                                label = { Text(vf.name) }
-                            )
-                        }
-                    }
-
                     SettingsSwitchRow(
                         title = "Include subfolders",
-                        subtitle = "Walk nested directories up to 8 levels deep",
+                        subtitle = "Search inside every folder, including SD cards and USB drives",
                         checked = s.includeSubfolders,
                         tag = "toggle_include_subfolders",
                         onCheckedChange = { viewModel.onEvent(SettingsEvent.SetIncludeSubfolders(it)) }

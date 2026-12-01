@@ -164,20 +164,6 @@ fun ZipGridCard(
                 PlaceholderArt(item = item, compact = false)
             }
 
-            // Cinematic bottom scrim
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.42f)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            0f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.78f)
-                        )
-                    )
-            )
-
             if (showBadges) {
                 Row(
                     modifier = Modifier
@@ -190,13 +176,6 @@ fun ZipGridCard(
                         item.isEncrypted -> StatusPill("Locked", DesignTokens.Colors.ErrorRed)
                         item.isCorrupt -> StatusPill("Damaged", DesignTokens.Colors.ErrorRed)
                         !item.isVolumeMounted -> StatusPill("Offline", Color.Black.copy(alpha = 0.6f))
-                        !item.inspected -> Unit
-                        !item.hasCover -> Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(DesignTokens.Colors.WarningAmber)
-                        )
                     }
                 }
             }
@@ -230,37 +209,6 @@ fun ZipGridCard(
                 }
             }
 
-            // Bottom meta row on the artwork
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .padding(start = 12.dp, end = 10.dp, bottom = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = when {
-                        !item.inspected -> "Analysing…"
-                        item.lastFrameIndex > 0 && item.imageCount > 0 ->
-                            "${item.lastFrameIndex + 1} / ${item.imageCount}"
-                        else -> "${item.imageCount} images"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White.copy(alpha = 0.92f),
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1
-                )
-                if (showBadges) {
-                    GlassPill {
-                        Text(
-                            text = volumeBadgeLabel(item.volumeId),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White
-                        )
-                    }
-                }
-            }
-
             if (item.lastFrameIndex > 0 && item.imageCount > 1) {
                 val ratio = ((item.lastFrameIndex + 1).toFloat() / item.imageCount).coerceIn(0f, 1f)
                 Box(
@@ -290,13 +238,16 @@ fun ZipGridCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 2.dp)
             )
-            Text(
-                text = formatBytes(item.sizeBytes),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                modifier = Modifier.padding(horizontal = 2.dp)
-            )
+            // Only removable storage gets a tag, so internal files stay uncluttered.
+            if (item.volumeId != "primary") {
+                Text(
+                    text = volumeTag(item.volumeId),
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
+            }
         }
     }
 }
@@ -371,9 +322,7 @@ fun ZipListRow(
             Spacer(modifier = Modifier.height(3.dp))
             Text(
                 text = buildString {
-                    if (item.inspected) append("${item.imageCount} images") else append("Analysing…")
-                    append("  ·  ${formatBytes(item.sizeBytes)}")
-                    if (item.lastFrameIndex > 0) append("  ·  p.${item.lastFrameIndex + 1}")
+                    append(if (item.volumeId == "primary") "Internal storage" else volumeTag(item.volumeId))
                     if (!item.isVolumeMounted) append("  ·  Offline")
                     if (item.isCorrupt) append("  ·  Damaged")
                     if (item.isEncrypted) append("  ·  Locked")
@@ -419,13 +368,6 @@ fun ZipListRow(
                         contentDescription = "Favorite",
                         tint = DesignTokens.Colors.RoseFavorite,
                         modifier = Modifier.size(16.dp)
-                    )
-                }
-                if (showBadges) {
-                    Text(
-                        text = volumeBadgeLabel(item.volumeId).uppercase(),
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.primary
                     )
                 }
             }
@@ -497,7 +439,7 @@ fun ContinueCard(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "${item.lastFrameIndex + 1} of ${item.imageCount}  ·  ${(ratio * 100).toInt()}%",
+                text = "Resume  ·  ${(ratio * 100).toInt()}%",
                 style = MaterialTheme.typography.labelMedium,
                 color = Color.White.copy(alpha = 0.75f)
             )
@@ -582,6 +524,13 @@ private fun PlaceholderArt(item: ZipItem, compact: Boolean) {
             )
         }
     }
+}
+
+private fun volumeTag(volumeId: String): String = when {
+    volumeId.startsWith("sdcard") -> "SD card"
+    volumeId.startsWith("usb") -> "USB drive"
+    volumeId.startsWith("saf") -> "Folder"
+    else -> volumeBadgeLabel(volumeId)
 }
 
 @Composable

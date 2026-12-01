@@ -606,14 +606,8 @@ class BrowserViewModel(
         val q = query.trim().lowercase()
 
         val filtered = items.asSequence()
-            .filter { item ->
-                when (appSettings.volumeFilter) {
-                    VolumeFilter.ALL -> true
-                    VolumeFilter.INTERNAL -> item.volumeId == "primary"
-                    VolumeFilter.SD -> item.volumeId.startsWith("sdcard")
-                    VolumeFilter.USB -> item.volumeId.startsWith("usb")
-                }
-            }
+            // The home screen always shows every volume (internal, SD card, USB). A stale
+            // persisted volume filter used to hide SD-card archives with no visible way back.
             .filter { item ->
                 when (filter) {
                     BrowserFilter.ALL -> true
