@@ -52,6 +52,19 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Slideshow
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ui.theme.DesignTokens
 import com.example.ui.viewmodel.OnboardingEffect
@@ -121,103 +134,154 @@ fun OnboardingScreen(
         }
     }
 
+    val primary = MaterialTheme.colorScheme.primary
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        MaterialTheme.colorScheme.background,
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        // Ambient champagne glow
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.62f)
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(primary.copy(alpha = 0.28f), primary.copy(alpha = 0f)),
+                        center = androidx.compose.ui.geometry.Offset(Float.POSITIVE_INFINITY, 0f),
+                        radius = 1400f
                     )
                 )
-            )
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(DesignTokens.Spacing.lg),
-        contentAlignment = Alignment.Center
-    ) {
-        Card(
+        )
+        Column(
             modifier = Modifier
-                .widthIn(max = 520.dp)
-                .fillMaxWidth(),
-            shape = RoundedCornerShape(DesignTokens.Radii.xl),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = DesignTokens.Spacing.lg, vertical = DesignTokens.Spacing.lg)
+                .widthIn(max = 560.dp),
+            verticalArrangement = Arrangement.spacedBy(DesignTokens.Spacing.md)
         ) {
-            Column(
+            Spacer(Modifier.height(DesignTokens.Spacing.xl))
+
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(RoundedCornerShape(DesignTokens.Radii.lg))
+                    .background(
+                        Brush.linearGradient(
+                            listOf(primary, DesignTokens.Colors.RoseGold)
+                        )
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.FolderZip,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(36.dp)
+                )
+            }
+
+            Spacer(Modifier.height(DesignTokens.Spacing.xs))
+
+            Text(
+                text = "WELCOME TO",
+                style = MaterialTheme.typography.labelMedium.copy(letterSpacing = 2.4.sp),
+                color = primary
+            )
+            Text(
+                text = stringResource(R.string.onboarding_title),
+                style = MaterialTheme.typography.displayMedium,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            Text(
+                text = stringResource(R.string.onboarding_subtitle),
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(Modifier.height(DesignTokens.Spacing.xs))
+
+            FeatureRow(Icons.Filled.Bolt, "Instant library", "Every ZIP on your phone, SD card and USB drive in one place.")
+            FeatureRow(Icons.Filled.Slideshow, "Cinematic slideshow", "Full-screen playback that remembers where you left off.")
+            FeatureRow(Icons.Filled.Lock, "Private by design", "Everything stays on your device. Nothing is uploaded.")
+
+            Spacer(Modifier.height(DesignTokens.Spacing.lg))
+
+            Button(
+                onClick = { viewModel.onEvent(OnboardingEvent.GrantClicked) },
+                shape = RoundedCornerShape(DesignTokens.Radii.pill),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(DesignTokens.Spacing.lg),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(DesignTokens.Spacing.md)
+                    .height(56.dp)
+                    .testTag("grant_permission_button")
             ) {
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    shape = CircleShape,
-                    modifier = Modifier.size(80.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Filled.FolderZip,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(40.dp)
-                        )
-                    }
-                }
-
-                Text(
-                    text = stringResource(R.string.onboarding_title),
-                    style = MaterialTheme.typography.displaySmall,
-                    textAlign = TextAlign.Center
-                )
-
-                Text(
-                    text = stringResource(R.string.onboarding_subtitle),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-
-                Spacer(modifier = Modifier.height(DesignTokens.Spacing.xs))
-
-                Button(
-                    onClick = { viewModel.onEvent(OnboardingEvent.GrantClicked) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("grant_permission_button")
-                ) {
-                    Icon(Icons.Filled.Security, contentDescription = null)
-                    Spacer(modifier = Modifier.size(DesignTokens.Spacing.xs))
-                    Text(stringResource(R.string.onboarding_grant_access))
-                }
-
-                OutlinedButton(
-                    onClick = { viewModel.onEvent(OnboardingEvent.ChooseFolderClicked) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("choose_folder_button")
-                ) {
-                    Icon(Icons.Filled.FolderOpen, contentDescription = null)
-                    Spacer(modifier = Modifier.size(DesignTokens.Spacing.xs))
-                    Text(stringResource(R.string.onboarding_choose_folder))
-                }
-
-                TextButton(
-                    onClick = { viewModel.onEvent(OnboardingEvent.OpenSettingsClicked) },
-                    modifier = Modifier.testTag("open_settings_button")
-                ) {
-                    Icon(
-                        Icons.Filled.Settings,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.size(DesignTokens.Spacing.xs))
-                    Text(stringResource(R.string.onboarding_open_settings))
-                }
+                Icon(Icons.Filled.Security, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.size(DesignTokens.Spacing.xs))
+                Text(stringResource(R.string.onboarding_grant_access), style = MaterialTheme.typography.labelLarge)
             }
+
+            OutlinedButton(
+                onClick = { viewModel.onEvent(OnboardingEvent.ChooseFolderClicked) },
+                shape = RoundedCornerShape(DesignTokens.Radii.pill),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .testTag("choose_folder_button")
+            ) {
+                Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.size(DesignTokens.Spacing.xs))
+                Text(stringResource(R.string.onboarding_choose_folder), style = MaterialTheme.typography.labelLarge)
+            }
+
+            TextButton(
+                onClick = { viewModel.onEvent(OnboardingEvent.OpenSettingsClicked) },
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .testTag("open_settings_button")
+            ) {
+                Icon(
+                    Icons.Filled.Settings,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.size(DesignTokens.Spacing.xs))
+                Text(
+                    stringResource(R.string.onboarding_open_settings),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeatureRow(icon: ImageVector, title: String, body: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(DesignTokens.Radii.md))
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(DesignTokens.Radii.md))
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+            Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

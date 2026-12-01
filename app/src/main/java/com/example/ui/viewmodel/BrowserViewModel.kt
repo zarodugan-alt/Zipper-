@@ -258,8 +258,11 @@ class BrowserViewModel(
         initialValue = BrowserState()
     )
 
+    private var lastAutoScanAt = 0L
+
     init {
         // Show cached rows immediately and revalidate the library in the background.
+        lastAutoScanAt = System.currentTimeMillis()
         works.enqueueScan(replace = false)
     }
 
@@ -524,6 +527,14 @@ class BrowserViewModel(
                     val custom = settings.settings.first().customScanRoots
                     if (!hasAll && custom.isEmpty()) {
                         _effects.send(BrowserEffect.NavigateToOnboarding)
+                        return@launch
+                    }
+                    // Returning to the app (e.g. after downloading a ZIP or granting access):
+                    // revalidate quietly, but never more than once every 20 seconds.
+                    val now = System.currentTimeMillis()
+                    if (now - lastAutoScanAt > 20_000L) {
+                        lastAutoScanAt = now
+                        works.enqueueScan(replace = false)
                     }
                 }
             }
@@ -649,4 +660,7 @@ class BrowserViewModel(
     }
 
     suspend fun loadThumbnail(item: ZipItem, px: Int) = zips.thumbnail(item, px)
+
+    /** Synchronous memory-cache lookup so recycled cards draw their cover on the first frame. */
+    fun peekThumbnail(item: ZipItem, px: Int) = zips.peekThumbnail(item, px)
 }
