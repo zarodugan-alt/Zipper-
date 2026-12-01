@@ -35,7 +35,8 @@ data class SlideshowState(
     val entries: List<String> = emptyList(),
     val order: List<String> = emptyList(),
     val currentIndex: Int = 0,
-    val playing: Boolean = true,
+    /** Auto-advance has been removed from the UI; navigation is manual (tap / swipe / volume keys). */
+    val playing: Boolean = false,
     val chromeVisible: Boolean = true,
     val currentBitmap: Bitmap? = null,
     val frameBitmaps: Map<Int, Bitmap> = emptyMap(),
@@ -56,6 +57,9 @@ sealed interface SlideshowEvent {
     data object ToggleShuffle : SlideshowEvent
     data object ToggleLoop : SlideshowEvent
     data object CycleInterval : SlideshowEvent
+    data object ToggleFit : SlideshowEvent
+    /** User interacted with the controls; keep them on screen a little longer. */
+    data object KeepChromeAlive : SlideshowEvent
     data object SaveFrame : SlideshowEvent
     data object StopAndPersist : SlideshowEvent
     data object Dismiss : SlideshowEvent
@@ -160,7 +164,7 @@ class SlideshowViewModel(
                         entries = imageEntries,
                         order = order,
                         currentIndex = startIdx,
-                        playing = appSettings.slideAutoPlayOnOpen,
+                        playing = false,
                         settings = appSettings,
                         loading = false,
                         error = null
@@ -202,6 +206,7 @@ class SlideshowViewModel(
             }
 
             SlideshowEvent.ToggleShuffle -> {
+                scheduleChromeAutoHide()
                 viewModelScope.launch {
                     val nextShuffle = !_state.value.settings.slideShuffle
                     settings.update { it.copy(slideShuffle = nextShuffle) }
@@ -216,9 +221,21 @@ class SlideshowViewModel(
             }
 
             SlideshowEvent.ToggleLoop -> {
+                scheduleChromeAutoHide()
                 viewModelScope.launch {
                     settings.update { it.copy(slideLoop = !it.slideLoop) }
                 }
+            }
+
+            SlideshowEvent.ToggleFit -> {
+                scheduleChromeAutoHide()
+                viewModelScope.launch {
+                    settings.update { it.copy(slideFitToScreen = !it.slideFitToScreen) }
+                }
+            }
+
+            SlideshowEvent.KeepChromeAlive -> {
+                if (_state.value.chromeVisible) scheduleChromeAutoHide()
             }
 
             SlideshowEvent.CycleInterval -> {
@@ -281,7 +298,8 @@ class SlideshowViewModel(
             add(center + 1)
             add(center - 1)
             add(center + 2)
-            if (_state.value.playing) add(center + 3)
+            add(center - 2)
+            add(center + 3)
         }.mapNotNull { i ->
             when {
                 i in order.indices -> i
@@ -352,10 +370,8 @@ class SlideshowViewModel(
     private fun scheduleChromeAutoHide() {
         chromeHideJob?.cancel()
         chromeHideJob = viewModelScope.launch {
-            delay(3000L)
-            if (_state.value.playing) {
-                _state.update { it.copy(chromeVisible = false) }
-            }
+            delay(com.example.ui.theme.DesignTokens.Motion.CHROME_AUTOHIDE_MS)
+            _state.update { it.copy(chromeVisible = false) }
         }
     }
 

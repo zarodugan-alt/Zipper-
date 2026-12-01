@@ -1,27 +1,45 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,52 +55,59 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BrokenImage
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.ZoomOutMap
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -99,7 +124,27 @@ import com.example.ui.viewmodel.ZipSlideViewModelFactory
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
-import kotlin.math.roundToInt
+
+/** Duration of a tap / volume-key page change. Short enough to feel instant, long enough to read as motion. */
+private const val NAV_ANIM_MS = 260
+
+/** A second tap landing this soon after the previous one is treated as a double-tap and ignored. */
+private const val DOUBLE_TAP_WINDOW_MS = 230L
+
+/** Tap zones: left 35 % = previous, right 35 % = next, centre = show / hide controls. */
+private const val SIDE_ZONE_FRACTION = 0.35f
+
+/** Remembers the last accepted tap across gestures (for double-tap suppression). */
+private class TapMemory {
+    var lastUpAt: Long = 0L
+    var lastPos: Offset = Offset.Zero
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 @Composable
 fun SlideshowScreen(
@@ -116,11 +161,17 @@ fun SlideshowScreen(
 
     var zoom by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
-    var jumpHintText by remember { mutableStateOf<String?>(null) }
+    var dismissDragY by remember { mutableFloatStateOf(0f) }
+    var hintText by remember { mutableStateOf<String?>(null) }
+    var hintNonce by remember { mutableStateOf(0) }
+    var showGestureGuide by rememberSaveable { mutableStateOf(true) }
 
-    BackHandler {
-        viewModel.onEvent(SlideshowEvent.Dismiss)
+    fun showHint(text: String) {
+        hintText = text
+        hintNonce++
     }
+
+    BackHandler { viewModel.onEvent(SlideshowEvent.Dismiss) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         viewModel.onEvent(SlideshowEvent.StopAndPersist)
@@ -128,15 +179,38 @@ fun SlideshowScreen(
 
     DisposableEffect(state.settings.slideKeepScreenOn) {
         view.keepScreenOn = state.settings.slideKeepScreenOn
+        onDispose { view.keepScreenOn = false }
+    }
+
+    // ---- Immersive full-screen: system bars follow the on-screen controls ----
+    val insetsController = remember(view) {
+        context.findActivity()?.window?.let { WindowCompat.getInsetsController(it, view) }
+    }
+    DisposableEffect(insetsController) {
+        val previousLightStatus = insetsController?.isAppearanceLightStatusBars ?: false
+        val previousLightNav = insetsController?.isAppearanceLightNavigationBars ?: false
+        insetsController?.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        insetsController?.isAppearanceLightStatusBars = false
+        insetsController?.isAppearanceLightNavigationBars = false
         onDispose {
-            view.keepScreenOn = false
+            insetsController?.show(WindowInsetsCompat.Type.systemBars())
+            insetsController?.isAppearanceLightStatusBars = previousLightStatus
+            insetsController?.isAppearanceLightNavigationBars = previousLightNav
+        }
+    }
+    LaunchedEffect(state.chromeVisible, insetsController) {
+        if (state.chromeVisible) {
+            insetsController?.show(WindowInsetsCompat.Type.systemBars())
+        } else {
+            insetsController?.hide(WindowInsetsCompat.Type.systemBars())
         }
     }
 
-    LaunchedEffect(jumpHintText) {
-        if (jumpHintText != null) {
+    LaunchedEffect(hintNonce) {
+        if (hintText != null) {
             delay(1100L)
-            jumpHintText = null
+            hintText = null
         }
     }
 
@@ -150,6 +224,10 @@ fun SlideshowScreen(
         }
     }
 
+    val dismissThresholdPx = with(density) { 140.dp.toPx() }
+    fun dismissFraction(): Float = (dismissDragY / (dismissThresholdPx * 2.2f)).coerceIn(0f, 1f)
+    val draggingToDismiss by remember { derivedStateOf { dismissDragY > 0f } }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -158,6 +236,7 @@ fun SlideshowScreen(
         when {
             state.loading -> {
                 state.placeholder?.let { cover ->
+                    AmbientBackdrop(bitmap = cover)
                     Image(
                         bitmap = cover.asImageBitmap(),
                         contentDescription = null,
@@ -167,10 +246,11 @@ fun SlideshowScreen(
                 }
                 CircularProgressIndicator(
                     color = MaterialTheme.colorScheme.primary,
+                    trackColor = Color.White.copy(alpha = 0.12f),
                     strokeWidth = 2.dp,
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size(36.dp)
+                        .size(40.dp)
                 )
             }
 
@@ -186,66 +266,117 @@ fun SlideshowScreen(
                     initialPage = state.currentIndex.coerceIn(state.order.indices),
                     pageCount = { state.order.size }
                 )
+                val tapMemory = remember { TapMemory() }
+                val nextFlash = remember { Animatable(0f) }
+                val prevFlash = remember { Animatable(0f) }
+                val edgeNudge = remember { Animatable(0f) }
+                val nudgePx = with(density) { 42.dp.toPx() }
 
-                suspend fun goToPage(target: Int) {
-                    val last = state.order.lastIndex
-                    val wrapped = when {
-                        target in 0..last -> target
-                        state.settings.slideLoop && target > last -> target % state.order.size
-                        state.settings.slideLoop && target < 0 ->
-                            ((target % state.order.size) + state.order.size) % state.order.size
-                        else -> target.coerceIn(0, last)
-                    }
-                    if (state.settings.slideTransition == SlideTransitionStyle.NONE) {
-                        pagerState.scrollToPage(wrapped)
-                    } else {
-                        pagerState.animateScrollToPage(wrapped, animationSpec = spring())
-                    }
-                }
-
-                fun jumpBy(delta: Int, showHint: Boolean = false) {
-                    val target = pagerState.currentPage + delta
+                fun resetZoomAnimated() {
+                    val startZoom = zoom
+                    val startPan = panOffset
+                    if (startZoom <= 1.001f && startPan == Offset.Zero) return
                     scope.launch {
-                        goToPage(target)
-                        if (showHint) {
-                            val sign = if (delta > 0) "+" else ""
-                            jumpHintText = "$sign$delta · ${pagerState.currentPage + 1}/${state.order.size}"
+                        animate(
+                            0f, 1f,
+                            animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
+                        ) { t, _ ->
+                            zoom = startZoom + (1f - startZoom) * t
+                            panOffset = startPan * (1f - t)
                         }
                     }
                 }
 
-                // Register hardware Volume Up / Down quick-jump listener
+                fun flash(forward: Boolean) {
+                    val a = if (forward) nextFlash else prevFlash
+                    scope.launch {
+                        a.snapTo(1f)
+                        a.animateTo(0f, tween(520, easing = LinearOutSlowInEasing))
+                    }
+                }
+
+                fun bounceAtEdge(forward: Boolean) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    showHint(if (forward) "Last image" else "First image")
+                    scope.launch {
+                        edgeNudge.animateTo(if (forward) -nudgePx else nudgePx, tween(90, easing = FastOutSlowInEasing))
+                        edgeNudge.animateTo(0f, spring(dampingRatio = 0.42f, stiffness = 520f))
+                    }
+                }
+
+                /**
+                 * Moves by [delta] pages immediately. Rapid repeated taps stack on the page that is
+                 * currently being animated to, so fast tapping never "loses" a step.
+                 */
+                fun navigate(delta: Int, withFlash: Boolean = true): Boolean {
+                    val count = state.order.size
+                    if (count <= 1) return false
+                    val base = if (pagerState.isScrollInProgress) pagerState.targetPage else pagerState.currentPage
+                    val raw = base + delta
+                    val wraps = raw !in 0 until count
+                    if (wraps && !state.settings.slideLoop) {
+                        bounceAtEdge(forward = delta > 0)
+                        return false
+                    }
+                    val target = ((raw % count) + count) % count
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (withFlash) flash(forward = delta > 0)
+                    if (wraps) showHint(if (delta > 0) "Back to the start" else "Jumped to the end")
+                    scope.launch {
+                        if (wraps || state.settings.slideTransition == SlideTransitionStyle.NONE || abs(target - base) > 3) {
+                            pagerState.scrollToPage(target)
+                        } else {
+                            pagerState.animateScrollToPage(
+                                target,
+                                animationSpec = tween(NAV_ANIM_MS, easing = FastOutSlowInEasing)
+                            )
+                        }
+                    }
+                    return true
+                }
+
+                fun handleTap(x: Float, width: Int) {
+                    showGestureGuide = false
+                    val zonesOn = state.settings.slideTapZones && state.order.size > 1 && zoom <= 1.05f
+                    when {
+                        zonesOn && x > width * (1f - SIDE_ZONE_FRACTION) -> navigate(+1) // right → next
+                        zonesOn && x < width * SIDE_ZONE_FRACTION -> navigate(-1)        // left → previous
+                        else -> viewModel.onEvent(SlideshowEvent.ToggleChrome)
+                    }
+                }
+
+                // Hardware volume keys: Down = forward, Up = back.
                 DisposableEffect(
                     volumeDispatcher,
                     state.settings.slideVolumeKeysNav,
                     state.settings.slideVolumeJumpStep,
-                    state.settings.slideLoop,
-                    state.settings.slideTransition,
                     state.order.size
                 ) {
                     if (state.settings.slideVolumeKeysNav && state.order.size > 1) {
                         volumeDispatcher.listener = object : VolumeKeyListener {
                             override fun onVolumeDown(): Boolean {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                jumpBy(state.settings.slideVolumeJumpStep, showHint = true)
+                                val step = state.settings.slideVolumeJumpStep
+                                if (navigate(step) && step > 1) {
+                                    showHint("+$step  ·  ${(pagerState.targetPage + 1)} / ${state.order.size}")
+                                }
                                 return true
                             }
 
                             override fun onVolumeUp(): Boolean {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                jumpBy(-state.settings.slideVolumeJumpStep, showHint = true)
+                                val step = state.settings.slideVolumeJumpStep
+                                if (navigate(-step) && step > 1) {
+                                    showHint("−$step  ·  ${(pagerState.targetPage + 1)} / ${state.order.size}")
+                                }
                                 return true
                             }
                         }
                     } else {
                         volumeDispatcher.listener = null
                     }
-                    onDispose {
-                        volumeDispatcher.listener = null
-                    }
+                    onDispose { volumeDispatcher.listener = null }
                 }
 
-                // Sync pager -> ViewModel
+                // Pager → ViewModel
                 LaunchedEffect(pagerState) {
                     snapshotFlow { pagerState.currentPage }.collect { page ->
                         zoom = 1f
@@ -254,7 +385,7 @@ fun SlideshowScreen(
                     }
                 }
 
-                // If shuffle changed index externally, snap pager
+                // ViewModel → pager (e.g. shuffle re-ordered the frames)
                 LaunchedEffect(state.currentIndex, state.order.size) {
                     val target = state.currentIndex.coerceIn(state.order.indices)
                     if (pagerState.currentPage != target && !pagerState.isScrollInProgress) {
@@ -262,516 +393,685 @@ fun SlideshowScreen(
                     }
                 }
 
-                // Auto-advance timer + subtle countdown bar progress
-                val countdownProgress = remember { Animatable(0f) }
-                LaunchedEffect(
-                    state.playing,
-                    pagerState.currentPage,
-                    state.settings.slideIntervalMs,
-                    state.settings.slideLoop,
-                    state.settings.slideTransition,
-                    state.order.size
-                ) {
-                    countdownProgress.snapTo(0f)
-                    if (!state.playing || state.order.size <= 1) return@LaunchedEffect
-                    val duration = state.settings.slideIntervalMs.coerceAtLeast(500)
-                    countdownProgress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = tween(durationMillis = duration, easing = LinearEasing)
-                    )
-                    val next = pagerState.currentPage + 1
-                    if (next < state.order.size) {
-                        goToPage(next)
-                    } else if (state.settings.slideLoop) {
-                        goToPage(0)
-                    } else {
-                        viewModel.onEvent(SlideshowEvent.TogglePlay)
+                LaunchedEffect(showGestureGuide) {
+                    if (showGestureGuide) {
+                        delay(2600L)
+                        showGestureGuide = false
                     }
                 }
 
-                val dismissThresholdPx = with(density) { 120.dp.toPx() }
+                // ---- Ambient blurred backdrop (fit mode) ----
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = 1f - dismissFraction() }
+                ) {
+                    if (state.settings.slideFitToScreen) {
+                        Crossfade(
+                            targetState = state.currentBitmap,
+                            animationSpec = tween(450),
+                            label = "ambient"
+                        ) { bmp ->
+                            if (bmp != null) AmbientBackdrop(bitmap = bmp)
+                        }
+                    }
+                }
 
-                HorizontalPager(
-                    state = pagerState,
-                    userScrollEnabled = zoom <= 1.01f,
-                    beyondViewportPageCount = 1,
+                // ---- Gesture surface + pager ----
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(
-                            state.settings.slideTapZones,
-                            state.settings.slideTransition,
-                            state.settings.slideLoop,
-                            state.order.size
-                        ) {
-                            detectTapGestures(
-                                onTap = { offset ->
-                                    if (state.settings.slideTapZones && zoom <= 1.05f && state.order.size > 1) {
-                                        val leftZoneEnd = size.width * 0.30f
-                                        val rightZoneStart = size.width * 0.70f
-                                        when {
-                                            offset.x < leftZoneEnd -> {
-                                                // Left side -> Next image
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                jumpBy(1)
-                                            }
-
-                                            offset.x > rightZoneStart -> {
-                                                // Right side -> Previous image
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                jumpBy(-1)
-                                            }
-
-                                            else -> {
-                                                viewModel.onEvent(SlideshowEvent.ToggleChrome)
-                                            }
-                                        }
-                                    } else {
-                                        viewModel.onEvent(SlideshowEvent.ToggleChrome)
-                                    }
-                                },
-                                onDoubleTap = {
-                                    if (zoom > 1.05f) {
-                                        zoom = 1f
-                                        panOffset = Offset.Zero
-                                    } else {
-                                        zoom = 2f
-                                    }
-                                },
-                                onLongPress = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    viewModel.onEvent(SlideshowEvent.SaveFrame)
-                                }
-                            )
+                        .graphicsLayer {
+                            translationX = edgeNudge.value
+                            translationY = dismissDragY
+                            val s = 1f - 0.12f * dismissFraction()
+                            scaleX = s
+                            scaleY = s
                         }
-                        .pointerInput(dismissThresholdPx) {
+                        .pointerInput(pagerState) {
+                            val longPressMs = viewConfiguration.longPressTimeoutMillis
+                            val slop = viewConfiguration.touchSlop
+                            val doubleTapSlop = 56.dp.toPx()
                             awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                var verticalDragTotal = 0f
+                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                val downAt = down.uptimeMillis
+                                val isSecondTapOfDouble =
+                                    downAt - tapMemory.lastUpAt < DOUBLE_TAP_WINDOW_MS &&
+                                        (down.position - tapMemory.lastPos).getDistance() < doubleTapSlop
+                                var lastTime = downAt
+                                var moved = false
+                                var multiTouch = false
+                                var longPressed = false
                                 var trackingVertical = false
-                                do {
-                                    val event = awaitPointerEvent()
-                                    val pointerCount = event.changes.count { it.pressed }
-                                    if (pointerCount >= 2) {
-                                        val z = event.calculateZoom()
-                                        val pan = event.calculatePan()
-                                        zoom = (zoom * z).coerceIn(1f, 4f)
-                                        if (zoom > 1f) {
-                                            panOffset += pan
-                                        } else {
-                                            panOffset = Offset.Zero
-                                        }
-                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
-                                    } else if (pointerCount == 1) {
-                                        val change = event.changes.first()
-                                        val delta = change.position - change.previousPosition
-                                        if (zoom > 1.01f) {
-                                            panOffset += delta
-                                            change.consume()
-                                        } else {
-                                            if (!trackingVertical && abs(delta.y) > abs(delta.x) * 1.4f && delta.y > 0f) {
-                                                trackingVertical = true
+                                var upPos = down.position
+
+                                while (true) {
+                                    val waitingForLongPress = !longPressed && !moved && !multiTouch
+                                    val event: PointerEvent? = if (waitingForLongPress) {
+                                        val remaining = downAt + longPressMs - lastTime
+                                        if (remaining <= 0L) null
+                                        else withTimeoutOrNull(remaining) { awaitPointerEvent(PointerEventPass.Initial) }
+                                    } else {
+                                        awaitPointerEvent(PointerEventPass.Initial)
+                                    }
+
+                                    if (event == null) {
+                                        // Finger held still: lock everything until it lifts.
+                                        longPressed = true
+                                        continue
+                                    }
+                                    lastTime = event.changes.maxOf { it.uptimeMillis }
+
+                                    val pressed = event.changes.filter { it.pressed }
+                                    if (pressed.size >= 2) multiTouch = true
+
+                                    when {
+                                        // Long-press then move: nothing toggles, nothing moves.
+                                        longPressed -> event.changes.forEach { it.consume() }
+
+                                        pressed.size >= 2 -> {
+                                            val z = event.calculateZoom()
+                                            val pan = event.calculatePan()
+                                            if (event.calculateCentroidSize() > 0f) {
+                                                zoom = (zoom * z).coerceIn(1f, 5f)
                                             }
-                                            if (trackingVertical) {
-                                                verticalDragTotal += delta.y
-                                                change.consume()
+                                            val maxX = (zoom - 1f) * size.width / 2f
+                                            val maxY = (zoom - 1f) * size.height / 2f
+                                            panOffset = if (zoom > 1f) {
+                                                Offset(
+                                                    (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                                    (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                                )
+                                            } else Offset.Zero
+                                            event.changes.forEach { it.consume() }
+                                        }
+
+                                        pressed.size == 1 -> {
+                                            val c = pressed.first()
+                                            val delta = c.position - c.previousPosition
+                                            if (!moved && (c.position - down.position).getDistance() > slop) {
+                                                moved = true
+                                                val total = c.position - down.position
+                                                trackingVertical = !multiTouch && zoom <= 1.01f &&
+                                                    total.y > 0f && abs(total.y) > abs(total.x) * 1.3f
+                                            }
+                                            if (zoom > 1.01f) {
+                                                val maxX = (zoom - 1f) * size.width / 2f
+                                                val maxY = (zoom - 1f) * size.height / 2f
+                                                panOffset = Offset(
+                                                    (panOffset.x + delta.x).coerceIn(-maxX, maxX),
+                                                    (panOffset.y + delta.y).coerceIn(-maxY, maxY)
+                                                )
+                                                c.consume()
+                                            } else if (trackingVertical) {
+                                                dismissDragY = (dismissDragY + delta.y).coerceAtLeast(0f)
+                                                c.consume()
+                                            }
+                                            upPos = c.position
+                                        }
+                                    }
+
+                                    if (event.changes.none { it.pressed }) {
+                                        upPos = event.changes.first().position
+                                        break
+                                    }
+                                }
+
+                                // Swipe-down-to-close
+                                if (trackingVertical) {
+                                    if (dismissDragY > dismissThresholdPx) {
+                                        viewModel.onEvent(SlideshowEvent.Dismiss)
+                                    } else {
+                                        val from = dismissDragY
+                                        scope.launch {
+                                            animate(from, 0f, animationSpec = spring(dampingRatio = 0.75f, stiffness = 500f)) { v, _ ->
+                                                dismissDragY = v
                                             }
                                         }
                                     }
-                                } while (event.changes.any { it.pressed })
+                                }
 
-                                if (trackingVertical && verticalDragTotal > dismissThresholdPx && zoom <= 1.01f) {
-                                    viewModel.onEvent(SlideshowEvent.Dismiss)
+                                if (zoom < 1.02f && zoom != 1f) resetZoomAnimated()
+
+                                val isTap = !moved && !longPressed && !multiTouch
+                                if (isTap) {
+                                    if (isSecondTapOfDouble) {
+                                        // Second half of a double-tap: swallow it, and don't let a
+                                        // third quick tap count as another double.
+                                        tapMemory.lastUpAt = 0L
+                                    } else {
+                                        tapMemory.lastUpAt = lastTime
+                                        tapMemory.lastPos = upPos
+                                        handleTap(upPos.x, size.width)
+                                    }
                                 }
                             }
                         }
-                ) { page ->
-                    val bmp = state.frameBitmaps[page]
-                    val scaleType = if (state.settings.slideFitToScreen) {
-                        ContentScale.Fit
-                    } else {
-                        ContentScale.Crop
-                    }
+                ) {
+                    HorizontalPager(
+                        state = pagerState,
+                        userScrollEnabled = zoom <= 1.01f,
+                        beyondViewportPageCount = 1,
+                        modifier = Modifier.fillMaxSize()
+                    ) { page ->
+                        val bmp = state.frameBitmaps[page]
+                        val scaleType = if (state.settings.slideFitToScreen) ContentScale.Fit else ContentScale.Crop
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                val pageOffset =
-                                    (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
-                                when (state.settings.slideTransition) {
-                                    SlideTransitionStyle.SLIDE,
-                                    SlideTransitionStyle.NONE -> Unit
+                        // Frames that arrive after the page is on screen fade/scale in gently.
+                        val readyOnFirstShow = remember(page) { bmp != null }
+                        val reveal = remember(page) { Animatable(if (readyOnFirstShow) 1f else 0f) }
+                        LaunchedEffect(page, bmp != null) {
+                            if (bmp != null) reveal.animateTo(1f, tween(340, easing = LinearOutSlowInEasing))
+                        }
 
-                                    SlideTransitionStyle.FADE -> {
-                                        translationX = size.width * pageOffset
-                                        alpha = (1f - abs(pageOffset)).coerceIn(0f, 1f)
-                                    }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clipToBounds()
+                                .graphicsLayer {
+                                    val pageOffset =
+                                        (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
+                                    val f = abs(pageOffset).coerceIn(0f, 1f)
+                                    when (state.settings.slideTransition) {
+                                        SlideTransitionStyle.NONE -> Unit
 
-                                    SlideTransitionStyle.ZOOM_FADE -> {
-                                        val factor = (1f - abs(pageOffset)).coerceIn(0f, 1f)
-                                        val s = 0.88f + 0.12f * factor
-                                        translationX = size.width * pageOffset
-                                        alpha = factor
-                                        scaleX = s
-                                        scaleY = s
-                                    }
+                                        SlideTransitionStyle.SLIDE -> {
+                                            // Soft depth on the page that's leaving / arriving.
+                                            val s = 1f - 0.05f * f
+                                            scaleX = s
+                                            scaleY = s
+                                            alpha = 1f - 0.35f * f
+                                        }
 
-                                    SlideTransitionStyle.DEPTH -> {
-                                        if (pageOffset > 0f) {
-                                            val factor = (1f - pageOffset).coerceIn(0f, 1f)
-                                            val s = 0.88f + 0.12f * factor
+                                        SlideTransitionStyle.FADE -> {
                                             translationX = size.width * pageOffset
-                                            alpha = 0.35f + 0.65f * factor
+                                            alpha = 1f - f
+                                        }
+
+                                        SlideTransitionStyle.ZOOM_FADE -> {
+                                            val s = 0.88f + 0.12f * (1f - f)
+                                            translationX = size.width * pageOffset
+                                            alpha = 1f - f
                                             scaleX = s
                                             scaleY = s
                                         }
-                                    }
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (bmp != null) {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = state.order.getOrNull(page),
-                                contentScale = scaleType,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer {
-                                        if (page == pagerState.currentPage) {
-                                            scaleX = zoom
-                                            scaleY = zoom
-                                            translationX = panOffset.x
-                                            translationY = panOffset.y
+
+                                        SlideTransitionStyle.DEPTH -> {
+                                            if (pageOffset > 0f) {
+                                                val s = 0.85f + 0.15f * (1f - f)
+                                                translationX = size.width * pageOffset
+                                                alpha = 0.3f + 0.7f * (1f - f)
+                                                scaleX = s
+                                                scaleY = s
+                                            }
                                         }
                                     }
-                            )
-                        } else {
-                            val entryName = state.order.getOrNull(page)
-                            val placeholder = state.placeholder
-                            when {
-                                entryName != null && entryName in state.failedEntries -> {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Icon(
-                                            Icons.Filled.BrokenImage,
-                                            contentDescription = null,
-                                            tint = Color.White.copy(alpha = 0.5f),
-                                            modifier = Modifier.size(48.dp)
-                                        )
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                        Text(
-                                            text = "Can't display this image",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = Color.White.copy(alpha = 0.6f)
-                                        )
-                                    }
-                                }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = state.order.getOrNull(page),
+                                    contentScale = scaleType,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            val pageOffset =
+                                                (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
+                                            val r = reveal.value
+                                            alpha = r
+                                            var s = 0.965f + 0.035f * r
+                                            if (state.settings.slideTransition == SlideTransitionStyle.SLIDE) {
+                                                // Parallax: the picture travels slower than its page.
+                                                translationX = pageOffset * size.width * 0.35f
+                                            }
+                                            if (page == pagerState.currentPage) {
+                                                s *= zoom
+                                                translationX += panOffset.x
+                                                translationY = panOffset.y
+                                            }
+                                            scaleX = s
+                                            scaleY = s
+                                        }
+                                )
+                            } else {
+                                val entryName = state.order.getOrNull(page)
+                                val placeholder = state.placeholder
+                                when {
+                                    entryName != null && entryName in state.failedEntries -> BrokenFrame()
 
-                                // While the first frame decodes, show the cached cover so the
-                                // viewer opens instantly instead of on a blank spinner.
-                                placeholder != null && page == state.currentIndex -> {
-                                    Image(
+                                    placeholder != null && page == state.currentIndex -> Image(
                                         bitmap = placeholder.asImageBitmap(),
                                         contentDescription = null,
                                         contentScale = scaleType,
                                         modifier = Modifier.fillMaxSize()
                                     )
-                                }
 
-                                else -> CircularProgressIndicator(
-                                    color = MaterialTheme.colorScheme.primary,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(32.dp)
-                                )
+                                    else -> CircularProgressIndicator(
+                                        color = MaterialTheme.colorScheme.primary,
+                                        trackColor = Color.White.copy(alpha = 0.1f),
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
-                // Subtle auto-advance countdown progress line along the very top
-                if (state.playing && state.settings.slideShowProgressBar && state.order.size > 1) {
-                    LinearProgressIndicator(
-                        progress = { countdownProgress.value },
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = Color.White.copy(alpha = 0.15f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(2.dp)
-                            .align(Alignment.TopCenter)
+                // ---- Tap feedback: soft edge glow + chevron on the side that was tapped ----
+                EdgeFlash(alignment = Alignment.CenterEnd, progress = nextFlash.value, icon = Icons.Filled.ChevronRight)
+                EdgeFlash(alignment = Alignment.CenterStart, progress = prevFlash.value, icon = Icons.Filled.ChevronLeft)
+
+                // ---- First-open gesture guide ----
+                AnimatedVisibility(
+                    visible = showGestureGuide && state.settings.slideTapZones && state.order.size > 1,
+                    enter = fadeIn(tween(400)),
+                    exit = fadeOut(tween(500)),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    GestureGuide()
+                }
+
+                // ---- Top chrome ----
+                AnimatedVisibility(
+                    visible = state.chromeVisible && !draggingToDismiss,
+                    enter = fadeIn(tween(220)) + slideInVertically(tween(260, easing = FastOutSlowInEasing)) { -it / 2 },
+                    exit = fadeOut(tween(200)) + slideOutVertically(tween(220)) { -it / 2 },
+                    modifier = Modifier.align(Alignment.TopCenter)
+                ) {
+                    TopChrome(
+                        title = state.zip?.displayName.orEmpty(),
+                        subtitle = state.order.getOrNull(state.currentIndex)?.substringAfterLast('/').orEmpty(),
+                        onBack = { viewModel.onEvent(SlideshowEvent.Dismiss) }
                     )
                 }
 
-                // Floating Jump / Volume-key hint pill
+                // ---- Bottom floating dock (no player, no scrubber) ----
                 AnimatedVisibility(
-                    visible = jumpHintText != null,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(top = 120.dp)
+                    visible = state.chromeVisible && !draggingToDismiss,
+                    enter = fadeIn(tween(220)) + slideInVertically(tween(280, easing = FastOutSlowInEasing)) { it / 2 },
+                    exit = fadeOut(tween(200)) + slideOutVertically(tween(220)) { it / 2 },
+                    modifier = Modifier.align(Alignment.BottomCenter)
                 ) {
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.72f),
-                        shape = RoundedCornerShape(DesignTokens.Radii.pill)
+                    BottomDock(
+                        index = state.currentIndex,
+                        total = state.order.size,
+                        shuffle = state.settings.slideShuffle,
+                        loop = state.settings.slideLoop,
+                        fit = state.settings.slideFitToScreen,
+                        onShuffle = {
+                            showHint(if (state.settings.slideShuffle) "Shuffle off" else "Shuffle on")
+                            viewModel.onEvent(SlideshowEvent.ToggleShuffle)
+                        },
+                        onLoop = {
+                            showHint(if (state.settings.slideLoop) "Loop off" else "Loop on")
+                            viewModel.onEvent(SlideshowEvent.ToggleLoop)
+                        },
+                        onFit = {
+                            showHint(if (state.settings.slideFitToScreen) "Fill screen" else "Fit to screen")
+                            viewModel.onEvent(SlideshowEvent.ToggleFit)
+                        },
+                        onSave = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.onEvent(SlideshowEvent.KeepChromeAlive)
+                            viewModel.onEvent(SlideshowEvent.SaveFrame)
+                        }
+                    )
+                }
+
+                // ---- Floating hint pill ----
+                AnimatedVisibility(
+                    visible = hintText != null,
+                    enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.9f),
+                    exit = fadeOut(tween(260)) + scaleOut(targetScale = 0.95f),
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(DesignTokens.Radii.pill))
+                            .background(Color.Black.copy(alpha = 0.66f))
+                            .border(0.5.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(DesignTokens.Radii.pill))
+                            .padding(horizontal = 18.dp, vertical = 10.dp)
                     ) {
                         Text(
-                            text = jumpHintText.orEmpty(),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            text = hintText.orEmpty(),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White
                         )
                     }
                 }
 
-                // Zoom reset pill when zoomed in
+                // ---- Zoom indicator / reset ----
                 AnimatedVisibility(
                     visible = zoom > 1.05f,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
+                    enter = fadeIn() + scaleIn(initialScale = 0.9f),
+                    exit = fadeOut() + scaleOut(targetScale = 0.9f),
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
-                        .padding(bottom = if (state.chromeVisible) 136.dp else 24.dp)
-                ) {
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.75f),
-                        shape = RoundedCornerShape(DesignTokens.Radii.pill),
-                        modifier = Modifier
-                            .clickable {
-                                zoom = 1f
-                                panOffset = Offset.Zero
-                            }
-                            .testTag("zoom_reset_pill")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                Icons.Filled.ZoomOutMap,
-                                contentDescription = "Reset zoom",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = "${String.format("%.1f", zoom)}× · Reset",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White
-                            )
-                        }
-                    }
-                }
-
-                // Top Chrome Overlay
-                AnimatedVisibility(
-                    visible = state.chromeVisible,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                    modifier = Modifier.align(Alignment.TopCenter)
+                        .padding(bottom = if (state.chromeVisible) 104.dp else 28.dp)
                 ) {
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(DesignTokens.Colors.ScrimDark, Color.Transparent)
-                                )
-                            )
-                            .statusBarsPadding()
-                            .padding(horizontal = DesignTokens.Spacing.sm, vertical = DesignTokens.Spacing.xs),
-                        verticalAlignment = Alignment.CenterVertically
+                            .clip(RoundedCornerShape(DesignTokens.Radii.pill))
+                            .background(Color.Black.copy(alpha = 0.7f))
+                            .clickable { resetZoomAnimated() }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .testTag("zoom_reset_pill"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        IconButton(
-                            onClick = { viewModel.onEvent(SlideshowEvent.Dismiss) },
-                            modifier = Modifier.testTag("slideshow_back_button")
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Back",
-                                tint = Color.White
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = state.zip?.displayName.orEmpty(),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = state.order.getOrNull(state.currentIndex)?.substringAfterLast('/').orEmpty(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.75f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // Quick interval chip
-                        Surface(
-                            color = Color.Black.copy(alpha = 0.55f),
-                            shape = RoundedCornerShape(DesignTokens.Radii.pill),
-                            modifier = Modifier
-                                .clickable { viewModel.onEvent(SlideshowEvent.CycleInterval) }
-                                .testTag("slideshow_interval_chip")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    Icons.Filled.Timer,
-                                    contentDescription = "Cycle interval",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = "${state.settings.slideIntervalMs / 1000.0}s",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.width(6.dp))
-
-                        Surface(
-                            color = Color.Black.copy(alpha = 0.55f),
-                            shape = RoundedCornerShape(DesignTokens.Radii.pill)
-                        ) {
-                            Text(
-                                text = "${state.currentIndex + 1} / ${state.order.size}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(4.dp))
-                        IconButton(
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                viewModel.onEvent(SlideshowEvent.SaveFrame)
-                            },
-                            modifier = Modifier.testTag("slideshow_save_button")
-                        ) {
-                            Icon(
-                                Icons.Filled.Download,
-                                contentDescription = "Save frame to Gallery",
-                                tint = Color.White
-                            )
-                        }
-                    }
-                }
-
-                // Bottom Chrome Overlay with Quick-Jump Scrubber + Transport
-                AnimatedVisibility(
-                    visible = state.chromeVisible,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(Color.Transparent, DesignTokens.Colors.ScrimDark)
-                                )
-                            )
-                            .navigationBarsPadding()
-                            .padding(horizontal = DesignTokens.Spacing.md, vertical = DesignTokens.Spacing.sm)
-                    ) {
-                        if (state.order.size > 1) {
-                            Slider(
-                                value = pagerState.currentPage.toFloat(),
-                                onValueChange = { pos ->
-                                    val idx = pos.roundToInt().coerceIn(state.order.indices)
-                                    scope.launch { pagerState.scrollToPage(idx) }
-                                },
-                                valueRange = 0f..state.order.lastIndex.toFloat(),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = MaterialTheme.colorScheme.primary,
-                                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("slideshow_scrubber")
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = DesignTokens.Spacing.xs),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            IconButton(
-                                onClick = { viewModel.onEvent(SlideshowEvent.ToggleShuffle) },
-                                modifier = Modifier.testTag("slideshow_shuffle_button")
-                            ) {
-                                Icon(
-                                    Icons.Filled.Shuffle,
-                                    contentDescription = "Shuffle",
-                                    tint = if (state.settings.slideShuffle) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.7f)
-                                )
-                            }
-
-                            IconButton(
-                                onClick = { jumpBy(-1) },
-                                modifier = Modifier.testTag("slideshow_prev_button")
-                            ) {
-                                Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous", tint = Color.White)
-                            }
-
-                            Surface(
-                                color = MaterialTheme.colorScheme.primary,
-                                shape = CircleShape,
-                                modifier = Modifier.size(56.dp)
-                            ) {
-                                IconButton(
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        viewModel.onEvent(SlideshowEvent.TogglePlay)
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .testTag("slideshow_play_pause_button")
-                                ) {
-                                    Icon(
-                                        imageVector = if (state.playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                        contentDescription = if (state.playing) "Pause" else "Play",
-                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.size(28.dp)
-                                    )
-                                }
-                            }
-
-                            IconButton(
-                                onClick = { jumpBy(1) },
-                                modifier = Modifier.testTag("slideshow_next_button")
-                            ) {
-                                Icon(Icons.Filled.SkipNext, contentDescription = "Next", tint = Color.White)
-                            }
-
-                            IconButton(
-                                onClick = { viewModel.onEvent(SlideshowEvent.ToggleLoop) },
-                                modifier = Modifier.testTag("slideshow_loop_button")
-                            ) {
-                                Icon(
-                                    Icons.Filled.Repeat,
-                                    contentDescription = "Loop",
-                                    tint = if (state.settings.slideLoop) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.7f)
-                                )
-                            }
-                        }
+                        Icon(
+                            Icons.Filled.ZoomOutMap,
+                            contentDescription = "Reset zoom",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "${String.format(java.util.Locale.US, "%.1f", zoom)}×  ·  Reset",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White
+                        )
                     }
                 }
             }
         }
+    }
+}
+
+/** Heavily blurred, dimmed copy of the current frame that fills the letterbox bars. */
+@Composable
+private fun AmbientBackdrop(bitmap: android.graphics.Bitmap) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return // blur needs RenderEffect (API 31+)
+    Box(Modifier.fillMaxSize()) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    alpha = 0.55f
+                    scaleX = 1.15f
+                    scaleY = 1.15f
+                }
+                .blur(56.dp)
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.45f))
+        )
+    }
+}
+
+@Composable
+private fun BrokenFrame() {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            modifier = Modifier
+                .size(72.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.06f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Filled.BrokenImage,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.55f),
+                modifier = Modifier.size(32.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = "Can't display this image",
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color.White.copy(alpha = 0.6f)
+        )
+    }
+}
+
+@Composable
+private fun EdgeFlash(alignment: Alignment, progress: Float, icon: ImageVector) {
+    if (progress <= 0.001f) return
+    val isEnd = alignment == Alignment.CenterEnd
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .align(alignment)
+                .fillMaxHeight()
+                .width(140.dp)
+                .graphicsLayer { alpha = progress }
+                .background(
+                    Brush.horizontalGradient(
+                        colors = if (isEnd) {
+                            listOf(Color.Transparent, Color.White.copy(alpha = 0.10f))
+                        } else {
+                            listOf(Color.White.copy(alpha = 0.10f), Color.Transparent)
+                        }
+                    )
+                )
+        )
+        Box(
+            modifier = Modifier
+                .align(alignment)
+                .padding(horizontal = 18.dp)
+                .graphicsLayer {
+                    alpha = progress
+                    val travel = (1f - progress) * 28.dp.toPx()
+                    translationX = if (isEnd) travel else -travel
+                    val s = 0.85f + 0.15f * progress
+                    scaleX = s
+                    scaleY = s
+                }
+                .size(52.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.45f))
+                .border(0.5.dp, Color.White.copy(alpha = 0.2f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(30.dp))
+        }
+    }
+}
+
+@Composable
+private fun GestureGuide() {
+    Row(Modifier.fillMaxSize()) {
+        GuideZone("Previous", Icons.Filled.ChevronLeft, Modifier.weight(SIDE_ZONE_FRACTION), alignEnd = false)
+        Box(
+            Modifier
+                .weight(1f - 2 * SIDE_ZONE_FRACTION)
+                .fillMaxHeight(),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "Tap for\ncontrols",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.7f),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+        }
+        GuideZone("Next", Icons.Filled.ChevronRight, Modifier.weight(SIDE_ZONE_FRACTION), alignEnd = true)
+    }
+}
+
+@Composable
+private fun GuideZone(label: String, icon: ImageVector, modifier: Modifier, alignEnd: Boolean) {
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .background(
+                Brush.horizontalGradient(
+                    if (alignEnd) listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f))
+                    else listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent)
+                )
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(36.dp))
+            Text(
+                text = label.uppercase(),
+                style = MaterialTheme.typography.labelMedium.copy(letterSpacing = 2.sp, fontWeight = FontWeight.SemiBold),
+                color = Color.White
+            )
+        }
+    }
+}
+
+@Composable
+private fun TopChrome(title: String, subtitle: String, onBack: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent))
+            )
+            .statusBarsPadding()
+            .padding(start = 12.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        DockButton(
+            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            contentDescription = "Back",
+            onClick = onBack,
+            modifier = Modifier.testTag("slideshow_back_button")
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Crossfade(targetState = subtitle, animationSpec = tween(180), label = "entry_name") { name ->
+                Text(
+                    text = name,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.62f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomDock(
+    index: Int,
+    total: Int,
+    shuffle: Boolean,
+    loop: Boolean,
+    fit: Boolean,
+    onShuffle: () -> Unit,
+    onLoop: () -> Unit,
+    onFit: () -> Unit,
+    onSave: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))))
+            .navigationBarsPadding()
+            .padding(top = 28.dp, bottom = 18.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(DesignTokens.Radii.pill))
+                .background(Color.Black.copy(alpha = 0.55f))
+                .border(0.5.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(DesignTokens.Radii.pill))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            DockButton(
+                icon = Icons.Filled.Shuffle,
+                contentDescription = "Shuffle",
+                onClick = onShuffle,
+                active = shuffle,
+                modifier = Modifier.testTag("slideshow_shuffle_button")
+            )
+            DockButton(
+                icon = Icons.Filled.Repeat,
+                contentDescription = "Loop",
+                onClick = onLoop,
+                active = loop,
+                modifier = Modifier.testTag("slideshow_loop_button")
+            )
+
+            // Animated "12 / 80" counter
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AnimatedContent(
+                    targetState = index,
+                    transitionSpec = {
+                        val up = targetState > initialState
+                        (slideInVertically(tween(220)) { if (up) it else -it } + fadeIn(tween(220)))
+                            .togetherWith(slideOutVertically(tween(220)) { if (up) -it else it } + fadeOut(tween(160)))
+                            .using(SizeTransform(clip = false))
+                    },
+                    label = "counter"
+                ) { i ->
+                    Text(
+                        text = "${i + 1}",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color.White
+                    )
+                }
+                Text(
+                    text = "  /  $total",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White.copy(alpha = 0.5f)
+                )
+            }
+
+            DockButton(
+                icon = if (fit) Icons.Filled.FitScreen else Icons.Filled.CropFree,
+                contentDescription = if (fit) "Fill screen" else "Fit to screen",
+                onClick = onFit,
+                modifier = Modifier.testTag("slideshow_fit_button")
+            )
+            DockButton(
+                icon = Icons.Filled.Download,
+                contentDescription = "Save image to Gallery",
+                onClick = onSave,
+                modifier = Modifier.testTag("slideshow_save_button")
+            )
+        }
+    }
+}
+
+@Composable
+private fun DockButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    active: Boolean = false,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent)
+            .clickable(interactionSource = interaction, indication = ripple(color = Color.White), onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (active) MaterialTheme.colorScheme.primary else Color.White,
+            modifier = Modifier.size(22.dp)
+        )
     }
 }
