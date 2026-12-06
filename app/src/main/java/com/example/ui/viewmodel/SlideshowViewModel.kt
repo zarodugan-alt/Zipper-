@@ -35,7 +35,7 @@ data class SlideshowState(
     val entries: List<String> = emptyList(),
     val order: List<String> = emptyList(),
     val currentIndex: Int = 0,
-    /** Auto-advance has been removed from the UI; navigation is manual (tap / swipe / volume keys). */
+    /** True while the slideshow auto-advances. */
     val playing: Boolean = false,
     val chromeVisible: Boolean = true,
     val currentBitmap: Bitmap? = null,
@@ -164,7 +164,7 @@ class SlideshowViewModel(
                         entries = imageEntries,
                         order = order,
                         currentIndex = startIdx,
-                        playing = false,
+                        playing = appSettings.slideAutoPlayOnOpen && imageEntries.size > 1,
                         settings = appSettings,
                         loading = false,
                         error = null
@@ -239,14 +239,11 @@ class SlideshowViewModel(
             }
 
             SlideshowEvent.CycleInterval -> {
+                scheduleChromeAutoHide()
                 viewModelScope.launch {
-                    val presets = listOf(1500, 3000, 5000, 8000, 15000)
                     val currMs = _state.value.settings.slideIntervalMs
-                    val nextMs = presets.firstOrNull { it > currMs } ?: presets.first()
+                    val nextMs = INTERVAL_PRESETS.firstOrNull { it > currMs } ?: INTERVAL_PRESETS.first()
                     settings.update { it.copy(slideIntervalMs = nextMs) }
-                    _effects.send(
-                        SlideshowEffect.ShowToast("Interval: ${nextMs / 1000.0}s")
-                    )
                 }
             }
 
@@ -408,6 +405,7 @@ class SlideshowViewModel(
 
     companion object {
         private const val EXTRA_CACHED_FRAMES = 2
+        val INTERVAL_PRESETS = listOf(1000, 2000, 3000, 5000, 8000, 15000)
         private const val KEY_SHUFFLE_SEED = "slideshow_shuffle_seed"
         private const val KEY_CURRENT_FRAME = "slideshow_current_frame"
     }

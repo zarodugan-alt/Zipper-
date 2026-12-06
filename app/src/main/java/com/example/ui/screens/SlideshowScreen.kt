@@ -121,6 +121,17 @@ import com.example.ui.viewmodel.SlideshowEffect
 import com.example.ui.viewmodel.SlideshowEvent
 import com.example.ui.viewmodel.SlideshowViewModel
 import com.example.ui.viewmodel.ZipSlideViewModelFactory
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.ui.draw.drawBehind
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -308,7 +319,7 @@ fun SlideshowScreen(
                  * Moves by [delta] pages immediately. Rapid repeated taps stack on the page that is
                  * currently being animated to, so fast tapping never "loses" a step.
                  */
-                fun navigate(delta: Int, withFlash: Boolean = true): Boolean {
+                fun navigate(delta: Int, withFlash: Boolean = true, fromUser: Boolean = true): Boolean {
                     val count = state.order.size
                     if (count <= 1) return false
                     val base = if (pagerState.isScrollInProgress) pagerState.targetPage else pagerState.currentPage
@@ -319,9 +330,9 @@ fun SlideshowScreen(
                         return false
                     }
                     val target = ((raw % count) + count) % count
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (fromUser) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     if (withFlash) flash(forward = delta > 0)
-                    if (wraps) showHint(if (delta > 0) "Back to the start" else "Jumped to the end")
+                    if (wraps && fromUser) showHint(if (delta > 0) "Back to the start" else "Jumped to the end")
                     scope.launch {
                         if (wraps || state.settings.slideTransition == SlideTransitionStyle.NONE || abs(target - base) > 3) {
                             pagerState.scrollToPage(target)
@@ -390,6 +401,47 @@ fun SlideshowScreen(
                     val target = state.currentIndex.coerceIn(state.order.indices)
                     if (pagerState.currentPage != target && !pagerState.isScrollInProgress) {
                         pagerState.scrollToPage(target)
+                    }
+                }
+
+                // ---- Auto-play: the time line fills up, then the next image slides in ----
+                val countdown = remember { Animatable(0f) }
+                val holdTimer = zoom > 1.05f || draggingToDismiss
+                LaunchedEffect(
+                    state.playing,
+                    pagerState.currentPage,
+                    state.settings.slideIntervalMs,
+                    state.order.size,
+                    holdTimer
+                ) {
+                    countdown.snapTo(0f)
+                    if (!state.playing || state.order.size <= 1 || holdTimer) return@LaunchedEffect
+                    // Don't start counting until the current image is actually on screen.
+                    snapshotFlow { state.frameBitmaps[pagerState.currentPage] != null || state.order.getOrNull(pagerState.currentPage) in state.failedEntries }
+                        .first { it }
+                    countdown.animateTo(
+                        1f,
+                        tween(state.settings.slideIntervalMs.coerceAtLeast(500), easing = LinearEasing)
+                    )
+                    val atEnd = pagerState.currentPage >= state.order.lastIndex
+                    if (atEnd && !state.settings.slideLoop) {
+                        viewModel.onEvent(SlideshowEvent.TogglePlay)
+                        showHint("End of slideshow")
+                    } else {
+                        navigate(+1, withFlash = false, fromUser = false)
+                    }
+                }
+
+                val playPulse = remember { Animatable(0f) }
+                var pulsePlaying by remember { mutableStateOf(state.playing) }
+                fun togglePlay() {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    showGestureGuide = false
+                    pulsePlaying = !state.playing
+                    viewModel.onEvent(SlideshowEvent.TogglePlay)
+                    scope.launch {
+                        playPulse.snapTo(1f)
+                        playPulse.animateTo(0f, tween(650, easing = LinearOutSlowInEasing))
                     }
                 }
 
@@ -674,6 +726,33 @@ fun SlideshowScreen(
                     GestureGuide()
                 }
 
+                // ---- Centre play / pause pop ----
+                if (playPulse.value > 0.001f) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .graphicsLayer {
+                                val p = playPulse.value
+                                alpha = p
+                                val sc = 1.25f - 0.25f * p
+                                scaleX = sc
+                                scaleY = sc
+                            }
+                            .size(84.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.5f))
+                            .border(0.5.dp, Color.White.copy(alpha = 0.2f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (pulsePlaying) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(44.dp)
+                        )
+                    }
+                }
+
                 // ---- Top chrome ----
                 AnimatedVisibility(
                     visible = state.chromeVisible && !draggingToDismiss,
@@ -688,7 +767,7 @@ fun SlideshowScreen(
                     )
                 }
 
-                // ---- Bottom floating dock (no player, no scrubber) ----
+                // ---- Bottom floating dock ----
                 AnimatedVisibility(
                     visible = state.chromeVisible && !draggingToDismiss,
                     enter = fadeIn(tween(220)) + slideInVertically(tween(280, easing = FastOutSlowInEasing)) { it / 2 },
@@ -696,8 +775,16 @@ fun SlideshowScreen(
                     modifier = Modifier.align(Alignment.BottomCenter)
                 ) {
                     BottomDock(
-                        index = state.currentIndex,
-                        total = state.order.size,
+                        playing = state.playing,
+                        intervalMs = state.settings.slideIntervalMs,
+                        onTogglePlay = { togglePlay() },
+                        onCycleSpeed = {
+                            val curr = state.settings.slideIntervalMs
+                            val next = SlideshowViewModel.INTERVAL_PRESETS.firstOrNull { it > curr }
+                                ?: SlideshowViewModel.INTERVAL_PRESETS.first()
+                            showHint("${formatSeconds(next)} per image")
+                            viewModel.onEvent(SlideshowEvent.CycleInterval)
+                        },
                         shuffle = state.settings.slideShuffle,
                         loop = state.settings.slideLoop,
                         fit = state.settings.slideFitToScreen,
@@ -720,6 +807,30 @@ fun SlideshowScreen(
                         }
                     )
                 }
+
+                // ---- Time indicator line (always on top, full width) ----
+                val showTimeLine = state.playing && state.settings.slideShowProgressBar && state.order.size > 1
+                AnimatedVisibility(
+                    visible = showTimeLine,
+                    enter = fadeIn(tween(250)),
+                    exit = fadeOut(tween(250)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                ) {
+                    TimeLine(progress = { countdown.value })
+                }
+
+                // ---- Page number (stays visible even when the controls hide) ----
+                PageCounter(
+                    index = state.currentIndex,
+                    total = state.order.size,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.statusBars))
+                        .padding(top = 14.dp, end = 16.dp)
+                        .graphicsLayer { alpha = 1f - dismissFraction() }
+                )
 
                 // ---- Floating hint pill ----
                 AnimatedVisibility(
@@ -931,7 +1042,7 @@ private fun TopChrome(title: String, subtitle: String, onBack: () -> Unit) {
                 Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent))
             )
             .statusBarsPadding()
-            .padding(start = 12.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
+            .padding(start = 12.dp, end = 104.dp, top = 8.dp, bottom = 28.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         DockButton(
@@ -964,8 +1075,10 @@ private fun TopChrome(title: String, subtitle: String, onBack: () -> Unit) {
 
 @Composable
 private fun BottomDock(
-    index: Int,
-    total: Int,
+    playing: Boolean,
+    intervalMs: Int,
+    onTogglePlay: () -> Unit,
+    onCycleSpeed: () -> Unit,
     shuffle: Boolean,
     loop: Boolean,
     fit: Boolean,
@@ -989,7 +1102,7 @@ private fun BottomDock(
                 .border(0.5.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(DesignTokens.Radii.pill))
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             DockButton(
                 icon = Icons.Filled.Shuffle,
@@ -1006,32 +1119,66 @@ private fun BottomDock(
                 modifier = Modifier.testTag("slideshow_loop_button")
             )
 
-            // Animated "12 / 80" counter
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // Speed chip: tap to cycle 1s → 2s → 3s → 5s → 8s → 15s
+            Box(
+                modifier = Modifier
+                    .height(36.dp)
+                    .clip(RoundedCornerShape(DesignTokens.Radii.pill))
+                    .clickable(onClick = onCycleSpeed)
+                    .padding(horizontal = 10.dp)
+                    .testTag("slideshow_interval_chip"),
+                contentAlignment = Alignment.Center
             ) {
-                AnimatedContent(
-                    targetState = index,
-                    transitionSpec = {
-                        val up = targetState > initialState
-                        (slideInVertically(tween(220)) { if (up) it else -it } + fadeIn(tween(220)))
-                            .togetherWith(slideOutVertically(tween(220)) { if (up) -it else it } + fadeOut(tween(160)))
-                            .using(SizeTransform(clip = false))
-                    },
-                    label = "counter"
-                ) { i ->
-                    Text(
-                        text = "${i + 1}",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = Color.White
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Filled.Timer,
+                        contentDescription = "Change speed",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    AnimatedContent(
+                        targetState = formatSeconds(intervalMs),
+                        transitionSpec = {
+                            (slideInVertically(tween(200)) { it } + fadeIn(tween(200)))
+                                .togetherWith(slideOutVertically(tween(200)) { -it } + fadeOut(tween(150)))
+                                .using(SizeTransform(clip = false))
+                        },
+                        label = "speed"
+                    ) { label ->
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            // Big play / pause
+            val playInteraction = remember { MutableInteractionSource() }
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = 4.dp)
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary)
+                    .clickable(
+                        interactionSource = playInteraction,
+                        indication = ripple(color = Color.White),
+                        onClick = onTogglePlay
+                    )
+                    .testTag("slideshow_play_pause_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Crossfade(targetState = playing, animationSpec = tween(160), label = "play_icon") { isPlaying ->
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause" else "Play",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(28.dp)
                     )
                 }
-                Text(
-                    text = "  /  $total",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = Color.White.copy(alpha = 0.5f)
-                )
             }
 
             DockButton(
@@ -1047,6 +1194,76 @@ private fun BottomDock(
                 modifier = Modifier.testTag("slideshow_save_button")
             )
         }
+    }
+}
+
+private fun formatSeconds(ms: Int): String =
+    if (ms % 1000 == 0) "${ms / 1000}s" else String.format(java.util.Locale.US, "%.1fs", ms / 1000f)
+
+/** Thin champagne line along the very top edge that fills up until the next image. */
+@Composable
+private fun TimeLine(progress: () -> Float) {
+    val primary = MaterialTheme.colorScheme.primary
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(3.dp)
+            .background(Color.White.copy(alpha = 0.14f))
+            .testTag("slideshow_time_line")
+    ) {
+        // Drawn in the draw phase so the per-frame progress never triggers recomposition.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val w = size.width * progress().coerceIn(0f, 1f)
+                    drawRect(color = primary, size = androidx.compose.ui.geometry.Size(w, size.height))
+                    // Soft glowing head
+                    if (w > 0f) {
+                        drawCircle(
+                            color = primary.copy(alpha = 0.55f),
+                            radius = size.height * 1.6f,
+                            center = Offset(w, size.height / 2f)
+                        )
+                    }
+                }
+        )
+    }
+}
+
+/** Glass pill with an odometer-style "12 / 80" page number. */
+@Composable
+private fun PageCounter(index: Int, total: Int, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(DesignTokens.Radii.pill))
+            .background(Color.Black.copy(alpha = 0.5f))
+            .border(0.5.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(DesignTokens.Radii.pill))
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .testTag("slideshow_page_counter"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AnimatedContent(
+            targetState = index,
+            transitionSpec = {
+                val up = targetState > initialState
+                (slideInVertically(tween(220)) { if (up) it else -it } + fadeIn(tween(220)))
+                    .togetherWith(slideOutVertically(tween(220)) { if (up) -it else it } + fadeOut(tween(160)))
+                    .using(SizeTransform(clip = false))
+            },
+            label = "page_counter"
+        ) { i ->
+            Text(
+                text = "${i + 1}",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = Color.White
+            )
+        }
+        Text(
+            text = " / $total",
+            style = MaterialTheme.typography.labelLarge,
+            color = Color.White.copy(alpha = 0.55f)
+        )
     }
 }
 

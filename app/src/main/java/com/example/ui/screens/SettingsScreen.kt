@@ -282,6 +282,56 @@ fun SettingsScreen(
             // Slideshow
             item {
                 SettingsSectionCard(title = "Slideshow") {
+                    var sliderIntervalMs by remember(s.slideIntervalMs) {
+                        mutableFloatStateOf(s.slideIntervalMs.toFloat())
+                    }
+                    val snappedPreviewMs = ((sliderIntervalMs / 500f).roundToInt() * 500).coerceIn(500, 30000)
+                    val seconds = (snappedPreviewMs / 1000f)
+                    Text(
+                        text = "Time per image: ${String.format("%.1f", seconds)}s",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Slider(
+                        value = sliderIntervalMs,
+                        onValueChange = { sliderIntervalMs = it },
+                        onValueChangeFinished = {
+                            val snapped = ((sliderIntervalMs / 500f).roundToInt() * 500).coerceIn(500, 30000)
+                            viewModel.onEvent(SettingsEvent.SetSlideIntervalMs(snapped))
+                        },
+                        valueRange = 500f..30000f,
+                        modifier = Modifier.testTag("slide_interval_slider")
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(DesignTokens.Spacing.xs)
+                    ) {
+                        listOf(1000, 2000, 3000, 5000, 10000, 15000).forEach { ms ->
+                            FilterChip(
+                                selected = s.slideIntervalMs == ms,
+                                onClick = { viewModel.onEvent(SettingsEvent.SetSlideIntervalMs(ms)) },
+                                label = { Text("${ms / 1000}s") }
+                            )
+                        }
+                    }
+
+                    SettingsSwitchRow(
+                        title = "Auto-play on open",
+                        subtitle = "Start the slideshow automatically when opening an archive",
+                        checked = s.slideAutoPlayOnOpen,
+                        tag = "toggle_slide_autoplay",
+                        onCheckedChange = { viewModel.onEvent(SettingsEvent.SetSlideAutoPlayOnOpen(it)) }
+                    )
+                    SettingsSwitchRow(
+                        title = "Time indicator line",
+                        subtitle = "Show a line at the top that fills up until the next image",
+                        checked = s.slideShowProgressBar,
+                        tag = "toggle_slide_progress_bar",
+                        onCheckedChange = { viewModel.onEvent(SettingsEvent.SetSlideShowProgressBar(it)) }
+                    )
+
+                    Spacer(modifier = Modifier.height(DesignTokens.Spacing.xs))
                     Text("Next image animation", style = MaterialTheme.typography.labelLarge)
                     Row(
                         modifier = Modifier
