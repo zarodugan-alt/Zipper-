@@ -12,7 +12,7 @@ fi
 status=${PIPESTATUS[0]}
 
 if [[ $status -ne 0 ]]; then
-  details=$(grep -E '(^e: |^> |What went wrong:|Execution failed|FAILURE:|Caused by:| error:)' "$log_file" | tail -n 24 || true)
+  details=$(grep -Ei '(error|failed|failure|exception|caused by|what went wrong|^e:)' "$log_file" | grep -Ev '^> Task .* (UP-TO-DATE|NO-SOURCE|FROM-CACHE|SKIPPED)$' | tail -n 24 || true)
   if [[ -z "$details" ]]; then
     details=$(tail -n 36 "$log_file")
   fi
