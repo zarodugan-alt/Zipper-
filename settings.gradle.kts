@@ -24,4 +24,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "ZipSlide"
 
-include(":app")
+include(":app", ":phoneagent")
