@@ -5,5 +5,5 @@
     android:accessibilityFlags="flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
-    android:description="Reads accessible UI labels and performs user-requested screen actions while a session is active."
+    android:description="@string/accessibility_service_description"
     android:notificationTimeout="150" />

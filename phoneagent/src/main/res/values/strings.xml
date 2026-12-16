@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Reads accessible UI labels and performs user-requested screen actions while a session is active.</string>
+</resources>
