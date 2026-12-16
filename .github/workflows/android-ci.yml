@@ -12,7 +12,7 @@ jobs:
   build-and-test:
     name: Build, unit tests, lint, and API 28 emulator tests
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 75
 
     steps:
       - name: Check out source
@@ -67,9 +67,10 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 28
-          target: google_apis
+          target: default
           arch: x86_64
           profile: pixel_2
+          emulator-boot-timeout: 1200
           emulator-options: >-
             -no-window
             -gpu swiftshader_indirect
