@@ -63,6 +63,13 @@ jobs:
           CI_USE_XVFB: '1'
         run: bash .github/scripts/run-gradle-ci.sh :app:assembleDebug :phoneagent:assembleDebug
 
+      - name: Enable KVM for the Android emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
       - name: Run instrumentation tests on Android 9 emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
