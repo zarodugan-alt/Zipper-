@@ -46,27 +46,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         val listener = volumeKeyDispatcher.listener
         if (listener != null) {
-            when (event.keyCode) {
+            when (keyCode) {
                 KeyEvent.KEYCODE_VOLUME_UP -> {
-                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount % 3 == 0) {
+                    if (event.repeatCount % 3 == 0) {
                         if (listener.onVolumeUp()) return true
-                    } else if (event.action == KeyEvent.ACTION_UP || event.action == KeyEvent.ACTION_DOWN) {
+                    } else {
                         return true
                     }
                 }
 
                 KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount % 3 == 0) {
+                    if (event.repeatCount % 3 == 0) {
                         if (listener.onVolumeDown()) return true
-                    } else if (event.action == KeyEvent.ACTION_UP || event.action == KeyEvent.ACTION_DOWN) {
+                    } else {
                         return true
                     }
                 }
             }
         }
-        return super.dispatchKeyEvent(event)
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (volumeKeyDispatcher.listener != null &&
+            (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 }
