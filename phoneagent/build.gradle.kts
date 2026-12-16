@@ -23,6 +23,8 @@ android {
     targetCompatibility = JavaVersion.VERSION_11
   }
   buildFeatures { compose = true }
+  // This prototype is side-loaded for personal use; keep API 28 targeting for the Android 9 behavior under test.
+  lint { disable += "ExpiredTargetSdkVersion" }
 }
 
 dependencies {
