@@ -43,13 +43,19 @@ jobs:
           gradle-version: '9.3.1'
 
       - name: Run JVM unit tests
-        run: xvfb-run -a gradle --no-daemon --stacktrace :app:testDebugUnitTest :phoneagent:testDebugUnitTest
+        env:
+          CI_USE_XVFB: '1'
+        run: bash .github/scripts/run-gradle-ci.sh :app:testDebugUnitTest :phoneagent:testDebugUnitTest
 
       - name: Run Android lint
-        run: xvfb-run -a gradle --no-daemon --stacktrace :app:lintDebug :phoneagent:lintDebug
+        env:
+          CI_USE_XVFB: '1'
+        run: bash .github/scripts/run-gradle-ci.sh :app:lintDebug :phoneagent:lintDebug
 
       - name: Assemble both debug APKs
-        run: xvfb-run -a gradle --no-daemon --stacktrace :app:assembleDebug :phoneagent:assembleDebug
+        env:
+          CI_USE_XVFB: '1'
+        run: bash .github/scripts/run-gradle-ci.sh :app:assembleDebug :phoneagent:assembleDebug
 
       - name: Run instrumentation tests on Android 9 emulator
         uses: reactivecircus/android-emulator-runner@v2
@@ -65,7 +71,7 @@ jobs:
             -no-boot-anim
             -no-snapshot
           disable-animations: true
-          script: gradle --no-daemon --stacktrace :app:connectedDebugAndroidTest :phoneagent:connectedDebugAndroidTest
+          script: bash .github/scripts/run-gradle-ci.sh :app:connectedDebugAndroidTest :phoneagent:connectedDebugAndroidTest
 
       - name: Upload APKs and test reports
         if: always()
@@ -80,3 +86,4 @@ jobs:
             app/build/test-results/**
             phoneagent/build/reports/**
             phoneagent/build/test-results/**
+            gradle-ci.log
